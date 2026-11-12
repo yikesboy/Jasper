@@ -2,7 +2,7 @@ use crate::games::music_quiz::MusicQuizHandle;
 use crate::{games, Error as AppError};
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use serenity::all::{GuildId, Message};
+use serenity::all::{ChannelId, GuildId, Message};
 use serenity::http::Http;
 use thiserror::Error;
 
@@ -13,7 +13,12 @@ pub enum GameStateError {
 }
 
 pub struct GameState {
-    games: DashMap<GuildId, MusicQuizHandle>,
+    games: DashMap<GuildId, GuildMusicQuiz>,
+}
+
+struct GuildMusicQuiz {
+    channel_id: ChannelId,
+    quiz: MusicQuizHandle,
 }
 
 impl GameState {
@@ -26,12 +31,13 @@ impl GameState {
     pub fn start_quiz(
         &self,
         guild_id: GuildId,
+        channel_id: ChannelId,
         quiz: MusicQuizHandle,
     ) -> Result<(), GameStateError> {
         match self.games.entry(guild_id) {
             Entry::Occupied(_) => Err(GameStateError::GameAlreadyActiveInServer),
             Entry::Vacant(entry) => {
-                entry.insert(quiz);
+                entry.insert(GuildMusicQuiz { channel_id, quiz });
                 Ok(())
             }
         }
@@ -48,7 +54,11 @@ impl GameState {
 
         // Own the handle before awaiting: a DashMap guard would otherwise keep
         // a blocking shard lock held during scoring and Discord HTTP requests.
-        let quiz = self.games.get(&guild_id).map(|entry| entry.value().clone());
+        let quiz = self
+            .games
+            .get(&guild_id)
+            .filter(|entry| entry.channel_id == msg.channel_id)
+            .map(|entry| entry.quiz.clone());
         if let Some(quiz) = quiz {
             games::music_quiz::message_handler::handle_message(http, msg, &quiz).await?;
         }
