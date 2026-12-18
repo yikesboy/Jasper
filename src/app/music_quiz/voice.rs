@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tracing::debug;
 use url::Url;
 
+#[derive(Clone)]
 pub struct MusicQuizVoice {
     serenity_ctx: SerenityContext,
     guild_id: GuildId,

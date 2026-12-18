@@ -1,19 +1,22 @@
-mod preparation;
 mod notifier;
-mod runtime;
-mod voice;
 mod playback;
+mod preparation;
+mod runtime;
+mod supervisor;
+mod voice;
 
+pub use supervisor::SHUTDOWN_DRAIN_TIMEOUT;
+
+use crate::Context;
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::quiz::MusicQuiz;
-use crate::Context;
-use std::sync::Arc;
-use tracing::{info, warn};
-use url::Url;
 use preparation::MusicQuizPreparationService;
 use runtime::{
     MusicQuizRuntime, PreparedMusicQuiz, get_user_voice_channel, get_voice_channel_participants,
 };
+use std::sync::Arc;
+use tracing::{info, warn};
+use url::Url;
 
 const TOTAL_ROUNDS_DEFAULT: u32 = 5;
 
@@ -91,8 +94,7 @@ async fn prepare_quiz(
     playlist: String,
     total_rounds: Option<u32>,
 ) -> Result<PreparedMusicQuiz, MusicQuizCommandError> {
-    let spotify_playlist =
-        Url::parse(&playlist).map_err(MusicQuizCommandError::InvalidUrl)?;
+    let spotify_playlist = Url::parse(&playlist).map_err(MusicQuizCommandError::InvalidUrl)?;
 
     let guild_id = ctx
         .guild_id()

@@ -8,6 +8,7 @@ mod services;
 #[cfg(test)]
 mod error_tests;
 
+use crate::app::music_quiz::SHUTDOWN_DRAIN_TIMEOUT;
 use crate::commands::MusicQuizCommandError;
 use crate::config::{Config, ConfigError};
 use crate::events::{MessageEventError, handle_message};
@@ -76,11 +77,16 @@ async fn main() -> Result<(), Error> {
 async fn run() -> Result<(), Error> {
     let config = Config::from_env()?;
     info!(
-        environment = if config.is_dev() { "development" } else { "production" },
+        environment = if config.is_dev() {
+            "development"
+        } else {
+            "production"
+        },
         "Loaded configuration"
     );
 
-    let framework = create_framework(config.clone());
+    let game_state = Arc::new(GameState::new());
+    let framework = create_framework(config.clone(), Arc::clone(&game_state));
     let intents = GatewayIntents::non_privileged()
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::GUILD_VOICE_STATES
@@ -90,14 +96,47 @@ async fn run() -> Result<(), Error> {
         .register_songbird()
         .await?;
 
+    let shard_manager = Arc::clone(&client.shard_manager);
+    let shutdown_game_state = Arc::clone(&game_state);
+    let shutdown_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("Shutdown signal received; draining active music quiz sessions");
+        shutdown_game_state.shutdown(SHUTDOWN_DRAIN_TIMEOUT).await;
+        shard_manager.shutdown_all().await;
+    });
+
     info!("Starting Discord client");
-    client.start().await?;
+    let start_result = client.start().await;
+    shutdown_task.abort();
+    game_state.shutdown(SHUTDOWN_DRAIN_TIMEOUT).await;
+    start_result?;
     Ok(())
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 fn init_tracing() {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
@@ -106,7 +145,7 @@ fn init_tracing() {
         .init();
 }
 
-fn create_framework(config: Config) -> Framework<Data, Error> {
+fn create_framework(config: Config, game_state: Arc<GameState>) -> Framework<Data, Error> {
     Framework::builder()
         .options(FrameworkOptions {
             commands: commands::get_commands(),
@@ -117,6 +156,7 @@ fn create_framework(config: Config) -> Framework<Data, Error> {
         })
         .setup(move |context, ready, framework| {
             let config = config.clone();
+            let game_state = Arc::clone(&game_state);
             let commands = &framework.options().commands;
             Box::pin(async move {
                 info!(
@@ -136,7 +176,7 @@ fn create_framework(config: Config) -> Framework<Data, Error> {
 
                 info!("Initialized shared application state");
                 Ok(Data {
-                    game_state: Arc::new(GameState::new()),
+                    game_state,
                     itunes: Arc::new(ItunesClient::new(None)),
                     spotify: Arc::new(spotify),
                 })
@@ -151,9 +191,9 @@ async fn register_commands(
     commands: &[poise::Command<Data, Error>],
 ) -> Result<(), Error> {
     if config.is_dev() {
-        let guild_id = config
-            .discord_testing_guild_id
-            .ok_or_else(|| ConfigError::MissingEnvironmentVariable("DISCORD_TESTING_GUILD_ID".to_string()))?;
+        let guild_id = config.discord_testing_guild_id.ok_or_else(|| {
+            ConfigError::MissingEnvironmentVariable("DISCORD_TESTING_GUILD_ID".to_string())
+        })?;
 
         info!(guild_id, "Registering development guild commands");
         register_in_guild(context, commands, GuildId::new(guild_id)).await?;

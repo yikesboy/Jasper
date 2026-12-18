@@ -1,17 +1,19 @@
 use super::notifier::MusicQuizNotifier;
 use super::playback::{PlaybackState, wait_until_ended, wait_until_ready};
+use super::supervisor::{CleanupTimeouts, SessionCleanup, SessionSupervisor, WorkerExit};
 use super::voice::MusicQuizVoice;
 use crate::Context;
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::{
     MusicQuizHandle, QuizTrack, handle::RoundCompletion, quiz::MusicQuiz,
 };
-use crate::games::state::{GameState, GameStateError};
+use crate::games::state::{CancellationToken, GameState};
 use serenity::all::{ChannelId, GuildId, UserId};
+use serenity::async_trait;
 use serenity::client::Context as SerenityContext;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info};
 
 pub(crate) struct PreparedMusicQuiz {
     quiz: MusicQuiz,
@@ -59,70 +61,56 @@ impl MusicQuizRuntime {
 
     pub async fn start(self, prepared: PreparedMusicQuiz) -> Result<(), MusicQuizCommandError> {
         let round_count = prepared.tracks.len();
+        let guild_id = self.guild_id;
+        let channel_id = self.response_channel_id;
+        let voice_channel_id = prepared.voice_channel_id;
         let quiz = MusicQuizHandle::new(prepared.quiz);
+        let cleanup = Arc::new(RuntimeCleanup {
+            voice: self.voice.clone(),
+            notifier: self.notifier.clone(),
+        });
+        let voice = self.voice.clone();
+        let game_state = Arc::clone(&self.game_state);
+        let tracks = prepared.tracks;
 
-        self.game_state
-            .start_quiz(self.guild_id, self.response_channel_id, quiz.clone())
-            .map_err(|error| match error {
-                GameStateError::GameAlreadyActiveInServer => {
-                    MusicQuizCommandError::GameAlreadyRunningInGuild
-                }
-            })?;
-
-        if let Err(error) = self.voice.join(prepared.voice_channel_id).await {
-            self.game_state.end_game(self.guild_id);
-            return Err(error);
+        let session_id = SessionSupervisor {
+            game_state,
+            guild_id,
+            channel_id,
+            quiz: quiz.clone(),
+            cleanup,
+            timeouts: CleanupTimeouts::default(),
         }
+        .start(
+            async move { voice.join(voice_channel_id).await },
+            move |cancel| async move { self.run_cancellable(quiz, tracks, cancel).await },
+        )
+        .await?;
 
         info!(
-            guild_id = self.guild_id.get(),
-            voice_channel_id = prepared.voice_channel_id.get(),
+            guild_id = guild_id.get(),
+            session_id = session_id.get(),
+            voice_channel_id = voice_channel_id.get(),
             rounds = round_count,
             "Music quiz runtime started"
         );
-        self.spawn_run_task(quiz, prepared.tracks);
         Ok(())
     }
 
-    fn spawn_run_task(self, quiz: MusicQuizHandle, tracks: Vec<QuizTrack>) {
-        tokio::spawn(async move {
-            let result = self.run(quiz.clone(), tracks).await;
-            // Also freeze an unfinished round if playback or messaging failed.
-            let _ = quiz.close_round().await;
-
-            if let Err(error) = self.voice.leave().await {
-                warn!(
-                    guild_id = self.guild_id.get(),
-                    error = %error,
-                    "Failed to leave voice channel during music quiz cleanup"
-                );
-            }
-            self.game_state.end_game(self.guild_id);
-
-            match result {
-                Ok(()) => {
-                    info!(
-                        guild_id = self.guild_id.get(),
-                        "Music quiz finished successfully"
-                    );
-                }
-                Err(error) => {
-                    error!(
-                        guild_id = self.guild_id.get(),
-                        error = %error,
-                        "Music quiz runtime failed"
-                    );
-
-                    if let Err(notification_error) = self.notifier.send_failure(&error).await {
-                        error!(
-                            guild_id = self.guild_id.get(),
-                            error = %notification_error,
-                            "Failed to send music quiz failure notification"
-                        );
-                    }
-                }
-            }
-        });
+    async fn run_cancellable(
+        self,
+        quiz: MusicQuizHandle,
+        tracks: Vec<QuizTrack>,
+        cancel: CancellationToken,
+    ) -> WorkerExit {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => WorkerExit::Cancelled,
+            result = self.run(quiz, tracks) => match result {
+                Ok(()) => WorkerExit::Completed,
+                Err(error) => WorkerExit::Failed(error),
+            },
+        }
     }
 
     async fn run(
@@ -174,6 +162,29 @@ impl MusicQuizRuntime {
         }
 
         self.notifier.send_final_results(&quiz).await
+    }
+}
+
+struct RuntimeCleanup {
+    voice: MusicQuizVoice,
+    notifier: MusicQuizNotifier,
+}
+
+#[async_trait]
+impl SessionCleanup for RuntimeCleanup {
+    async fn leave_voice(&self) -> Result<(), MusicQuizCommandError> {
+        self.voice.leave().await
+    }
+
+    async fn notify_failure(
+        &self,
+        error: &MusicQuizCommandError,
+    ) -> Result<(), MusicQuizCommandError> {
+        self.notifier.send_failure(error).await
+    }
+
+    async fn notify_cancelled(&self) -> Result<(), MusicQuizCommandError> {
+        self.notifier.send_cancelled().await
     }
 }
 

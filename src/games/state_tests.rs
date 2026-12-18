@@ -1,6 +1,5 @@
 use super::{GameState, GameStateError};
 use crate::games::music_quiz::{MusicQuizHandle, QuizTrack, quiz::MusicQuiz};
-use dashmap::DashMap;
 use serenity::{
     all::{ChannelId, GuildId, Message, MessageId, UserId},
     http::HttpBuilder,
@@ -105,9 +104,7 @@ fn colliding_guild(state: &GameState, guild_id: GuildId) -> GuildId {
 }
 
 async fn pending_http_allows_registry_writes(correct_guess: bool, http_failure: bool) {
-    let state = Arc::new(GameState {
-        games: DashMap::with_shard_amount(2),
-    });
+    let state = Arc::new(GameState::with_shard_amount(2));
     let guild_id = GuildId::new(1);
     let original = quiz("Africa").await;
     state

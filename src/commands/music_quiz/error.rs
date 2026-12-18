@@ -8,6 +8,15 @@ use url::ParseError;
 
 #[derive(Error, Debug)]
 pub enum MusicQuizCommandError {
+    #[error("Music quiz was cancelled.")]
+    QuizCancelled,
+
+    #[error("Music quiz encountered an unexpected internal error.")]
+    RuntimePanicked,
+
+    #[error("Bot is shutting down; cannot start a new music quiz.")]
+    ServiceShuttingDown,
+
     #[error("Audio preview did not become playable within 10 seconds.")]
     PlaybackStartupTimedOut,
 
