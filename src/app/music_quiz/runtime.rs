@@ -1,6 +1,6 @@
 use super::notifier::MusicQuizNotifier;
 use super::playback::{PlaybackState, wait_until_ended, wait_until_ready};
-use super::supervisor::{CleanupTimeouts, SessionCleanup, SessionSupervisor, WorkerExit};
+use super::supervisor::{CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit};
 use super::voice::MusicQuizVoice;
 use crate::Context;
 use crate::commands::MusicQuizCommandError;
@@ -79,7 +79,7 @@ impl MusicQuizRuntime {
             channel_id,
             quiz: quiz.clone(),
             cleanup,
-            timeouts: CleanupTimeouts::default(),
+            policy: CleanupPolicy::default(),
         }
         .start(
             async move { voice.join(voice_channel_id).await },
@@ -119,8 +119,7 @@ impl MusicQuizRuntime {
         tracks: Vec<QuizTrack>,
     ) -> Result<(), MusicQuizCommandError> {
         for track in tracks {
-            let preview_url = track.preview_url().clone();
-            let mut playback = self.voice.play_preview(&preview_url).await?;
+            let mut playback = self.voice.play_preview(track.preview_url()).await?;
             let ready_at =
                 wait_until_ready(&mut playback.state, &mut playback.disconnected).await?;
             // Until readiness there is no new round; the previous round stays closed.
@@ -172,8 +171,8 @@ struct RuntimeCleanup {
 
 #[async_trait]
 impl SessionCleanup for RuntimeCleanup {
-    async fn leave_voice(&self) -> Result<(), MusicQuizCommandError> {
-        self.voice.leave().await
+    async fn cleanup_voice(&self) -> Result<(), MusicQuizCommandError> {
+        self.voice.cleanup().await
     }
 
     async fn notify_failure(

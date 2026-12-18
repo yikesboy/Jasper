@@ -23,7 +23,7 @@ use serenity::all::{FullEvent, GatewayIntents, GuildId};
 use songbird::SerenityInit;
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
@@ -119,19 +119,28 @@ async fn wait_for_shutdown_signal() {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(mut sigterm) => {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(error) = result {
+                            warn!(error = %error, "Failed to listen for Ctrl+C shutdown signal");
+                        }
+                    }
                     _ = sigterm.recv() => {}
                 }
             }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+            Err(error) => {
+                warn!(error = %error, "Failed to register SIGTERM handler; falling back to Ctrl+C");
+                if let Err(ctrl_c_error) = tokio::signal::ctrl_c().await {
+                    warn!(error = %ctrl_c_error, "Failed to listen for Ctrl+C shutdown signal");
+                }
             }
         }
     }
 
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(error = %error, "Failed to listen for Ctrl+C shutdown signal");
+        }
     }
 }
 

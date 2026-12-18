@@ -1,4 +1,5 @@
-use super::SpotifyClient;
+use super::{SpotifyClient, SpotifyScanLimits};
+use crate::services::http::MetadataHttpTimeouts;
 use crate::services::spotify::SpotifyClientError;
 use serde_json::json;
 use std::time::Duration;
@@ -294,4 +295,219 @@ async fn zero_token_lifetime_is_rejected_instead_of_caching_invalid_credentials(
         Err(SpotifyClientError::InvalidTokenLifetime)
     ));
     assert_eq!(mock.requests().await.len(), 1);
+}
+
+async fn read_one_request(stream: &mut tokio::net::TcpStream) {
+    let mut bytes = Vec::new();
+    loop {
+        let mut buf = [0_u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            if bytes.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn token_request_stalled_headers_times_out_and_releases_auth_lock() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        // First request: accept and never send response headers.
+        let (mut stalled_stream, _) = listener.accept().await.unwrap();
+        read_one_request(&mut stalled_stream).await;
+
+        // Second request: respond with a valid token to prove the auth mutex was released.
+        let (mut healthy_stream, _) = listener.accept().await.unwrap();
+        read_one_request(&mut healthy_stream).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOKEN}",
+            TOKEN.len()
+        );
+        healthy_stream.write_all(response.as_bytes()).await.unwrap();
+
+        let _ = done_rx.await;
+    });
+
+    let client = SpotifyClient::with_config(
+        "client",
+        "secret",
+        Some("refresh"),
+        &base,
+        &format!("{base}/token"),
+        MetadataHttpTimeouts {
+            connect: Duration::from_secs(1),
+            read: Duration::from_millis(120),
+            request: Duration::from_millis(250),
+        },
+        SpotifyScanLimits::default(),
+    );
+
+    let error = client.get_bearer_token().await.unwrap_err();
+    match error {
+        SpotifyClientError::AuthenticationRequestFailed(source) => assert!(source.is_timeout()),
+        other => panic!("expected AuthenticationRequestFailed timeout, got {other:?}"),
+    }
+
+    assert_eq!(client.get_bearer_token().await.unwrap(), "access");
+    let _ = done_tx.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn playlist_response_stalled_mid_body_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        // 1. Token response succeeds.
+        let (mut token_stream, _) = listener.accept().await.unwrap();
+        read_one_request(&mut token_stream).await;
+        let token_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOKEN}",
+            TOKEN.len()
+        );
+        token_stream
+            .write_all(token_response.as_bytes())
+            .await
+            .unwrap();
+
+        // 2. Playlist response sends headers + partial JSON body, then stalls.
+        let (mut playlist_stream, _) = listener.accept().await.unwrap();
+        read_one_request(&mut playlist_stream).await;
+        playlist_stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 512\r\nConnection: close\r\n\r\n{\"items\":[",
+            )
+            .await
+            .unwrap();
+        let _ = done_rx.await;
+    });
+
+    let client = SpotifyClient::with_config(
+        "client",
+        "secret",
+        Some("refresh"),
+        &base,
+        &format!("{base}/token"),
+        MetadataHttpTimeouts {
+            connect: Duration::from_secs(1),
+            read: Duration::from_millis(120),
+            request: Duration::from_secs(5),
+        },
+        SpotifyScanLimits::default(),
+    );
+
+    let error = client.get_playlist_tracks(playlist()).await.unwrap_err();
+    match error {
+        SpotifyClientError::InvalidPlaylistResponse(source) => assert!(source.is_timeout()),
+        other => panic!("expected InvalidPlaylistResponse timeout, got {other:?}"),
+    }
+
+    let _ = done_tx.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn playlist_pagination_stops_at_max_pages_and_max_tracks() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_ref = std::sync::Arc::clone(&request_count);
+    let server_base = base.clone();
+
+    let server = tokio::spawn(async move {
+        // 1. Token response
+        let (mut token_stream, _) = listener.accept().await.unwrap();
+        read_one_request(&mut token_stream).await;
+        let token_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOKEN}",
+            TOKEN.len()
+        );
+        token_stream
+            .write_all(token_response.as_bytes())
+            .await
+            .unwrap();
+
+        // 2. Serve infinite pages of 2 tracks each.
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            read_one_request(&mut stream).await;
+            let page_idx = count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = json!({
+                "items": [
+                    {"item": {"name": format!("Song {page_idx}a"), "artists": [{"name": "Artist"}]}},
+                    {"item": {"name": format!("Song {page_idx}b"), "artists": [{"name": "Artist"}]}}
+                ],
+                "next": format!("{server_base}/playlists/test/items?page={}", page_idx + 1)
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    // Cap by max_pages = 2 (should fetch 2 pages = 4 tracks, never page 3).
+    let client = SpotifyClient::with_config(
+        "client",
+        "secret",
+        Some("refresh"),
+        &base,
+        &format!("{base}/token"),
+        MetadataHttpTimeouts::default(),
+        SpotifyScanLimits {
+            max_pages: 2,
+            max_tracks: 100,
+        },
+    );
+    let tracks = client.get_playlist_tracks(playlist()).await.unwrap();
+    assert_eq!(tracks.len(), 4);
+    assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Cap by max_tracks = 3 (should fetch 2 pages and truncate to 3 tracks).
+    let client_track_capped = SpotifyClient::with_config(
+        "client",
+        "secret",
+        Some("refresh"),
+        &base,
+        &format!("{base}/token"),
+        MetadataHttpTimeouts::default(),
+        SpotifyScanLimits {
+            max_pages: 10,
+            max_tracks: 3,
+        },
+    );
+    // Reuse token by seeding bearer_token directly so we don't need another /token call.
+    client_track_capped.auth.lock().await.bearer_token = Some((
+        "access".to_string(),
+        std::time::Instant::now() + Duration::from_secs(3600),
+    ));
+    let tracks = client_track_capped
+        .get_playlist_tracks(playlist())
+        .await
+        .unwrap();
+    assert_eq!(tracks.len(), 3);
+    assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+    server.abort();
 }

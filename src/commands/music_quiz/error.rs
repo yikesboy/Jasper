@@ -17,6 +17,14 @@ pub enum MusicQuizCommandError {
     #[error("Bot is shutting down; cannot start a new music quiz.")]
     ServiceShuttingDown,
 
+    #[error(
+        "Previous music quiz is still cleaning up its voice connection. Please try again shortly."
+    )]
+    VoiceCleanupPending,
+
+    #[error("Timed out preparing music quiz tracks. Please try again with a smaller playlist.")]
+    PreparationTimedOut,
+
     #[error("Audio preview did not become playable within 10 seconds.")]
     PlaybackStartupTimedOut,
 
