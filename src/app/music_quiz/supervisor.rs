@@ -432,3 +432,7 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
         "non-string panic payload".to_string()
     }
 }
+
+#[cfg(test)]
+#[path = "supervisor_tests.rs"]
+mod tests;

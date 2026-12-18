@@ -1,4 +1,4 @@
-use super::{GameState, GameStateError};
+use super::{CancellationToken, GameState, GameStateError, SessionPhase};
 use crate::games::music_quiz::{MusicQuizHandle, QuizTrack, quiz::MusicQuiz};
 use serenity::{
     all::{ChannelId, GuildId, Message, MessageId, UserId},
@@ -258,6 +258,69 @@ fn failed_reply_does_not_block_cleanup_or_replacement() {
         true,
         true,
     );
+}
+
+#[tokio::test]
+async fn end_session_only_removes_matching_session_id() {
+    let state = GameState::new();
+    let guild_id = GuildId::new(77);
+    let channel_id = ChannelId::new(88);
+
+    let first = state
+        .start_quiz(guild_id, channel_id, quiz("First").await)
+        .unwrap();
+    assert_eq!(
+        state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Starting
+    );
+    assert!(state.set_session_phase(guild_id, first.session_id, SessionPhase::Running));
+    assert_eq!(
+        state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Running
+    );
+
+    assert!(state.end_session(guild_id, first.session_id));
+    assert!(!state.end_session(guild_id, first.session_id));
+
+    let second = state
+        .start_quiz(guild_id, channel_id, quiz("Second").await)
+        .unwrap();
+    assert_ne!(first.session_id, second.session_id);
+
+    // Stale cleanup for the first session must neither mutate nor evict the second.
+    assert!(!state.set_session_phase(guild_id, first.session_id, SessionPhase::CleaningUp));
+    assert!(!state.end_session(guild_id, first.session_id));
+    assert_eq!(
+        state.session_status(guild_id).unwrap().session_id,
+        second.session_id
+    );
+    assert_eq!(
+        state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Starting
+    );
+}
+
+#[tokio::test]
+async fn cancellation_token_is_idempotent_and_wakes_current_and_late_waiters() {
+    let token = CancellationToken::new();
+    assert!(!token.is_cancelled());
+
+    let clone = token.clone();
+    let waiter = tokio::spawn(async move { clone.cancelled().await });
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+
+    token.cancel();
+    token.cancel();
+    assert!(token.is_cancelled());
+
+    timeout(Duration::from_secs(1), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(1), token.cancelled())
+        .await
+        .unwrap();
 }
 
 #[path = "channel_scope_tests.rs"]
