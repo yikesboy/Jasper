@@ -22,6 +22,9 @@ pub enum MusicQuizCommandError {
     )]
     VoiceCleanupPending,
 
+    #[error("Timed out preparing music quiz tracks. Please try again with a smaller playlist.")]
+    PreparationTimedOut,
+
     #[error("Audio preview did not become playable within 10 seconds.")]
     PlaybackStartupTimedOut,
 

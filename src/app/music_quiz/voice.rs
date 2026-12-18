@@ -1,5 +1,6 @@
 use super::playback::{self, PreviewPlayback};
 use crate::commands::MusicQuizCommandError;
+use crate::services::http::{StreamingHttpTimeouts, build_streaming_client};
 use reqwest::Client;
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
@@ -17,6 +18,7 @@ use url::Url;
 pub struct MusicQuizVoice {
     serenity_ctx: SerenityContext,
     guild_id: GuildId,
+    preview_http: Client,
     disconnected: watch::Receiver<bool>,
     disconnect_sender: watch::Sender<bool>,
 }
@@ -27,6 +29,7 @@ impl MusicQuizVoice {
         Self {
             serenity_ctx,
             guild_id,
+            preview_http: build_streaming_client(StreamingHttpTimeouts::default()),
             disconnected,
             disconnect_sender,
         }
@@ -68,8 +71,7 @@ impl MusicQuizVoice {
         );
         let handler_lock = self.get_handler().await?;
         let mut handler = handler_lock.lock().await;
-        let client = Client::new();
-        let source = HttpRequest::new(client, preview_url.to_string());
+        let source = HttpRequest::new(self.preview_http.clone(), preview_url.to_string());
 
         let mut track = Track::from(source);
         // Install observers before submission, so even immediate failures persist.
