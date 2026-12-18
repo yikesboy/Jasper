@@ -62,7 +62,7 @@ pub async fn start_from_command(
                 error = %error,
                 "Failed to send music quiz startup response"
             );
-            MusicQuizCommandError::ErrorCreatingResponse(error)
+            MusicQuizCommandError::ErrorCreatingResponse(Box::new(error))
         })?;
 
     runtime.start(prepared).await.map_err(|error| {
