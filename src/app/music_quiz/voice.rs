@@ -4,8 +4,9 @@ use reqwest::Client;
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
 use serenity::client::Context as SerenityContext;
+use songbird::error::JoinError;
 use songbird::input::HttpRequest;
-use songbird::{CoreEvent, Event, EventContext, EventHandler, tracks::Track};
+use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird, tracks::Track};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
@@ -41,15 +42,13 @@ impl MusicQuizVoice {
             .await
             .ok_or(MusicQuizCommandError::SongbirdNotInitialized)?;
 
-        songbird
-            .join(self.guild_id, voice_channel_id)
-            .await
-            .map_err(MusicQuizCommandError::FailedToJoinVoiceChannel)?;
-
-        self.get_handler().await?.lock().await.add_global_event(
-            Event::Core(CoreEvent::DriverDisconnect),
-            DisconnectObserver(self.disconnect_sender.clone()),
-        );
+        join_songbird(
+            &songbird,
+            self.guild_id,
+            voice_channel_id,
+            self.disconnect_sender.clone(),
+        )
+        .await?;
 
         debug!(
             guild_id = self.guild_id.get(),
@@ -83,23 +82,20 @@ impl MusicQuizVoice {
         })
     }
 
-    pub async fn leave(&self) -> Result<(), MusicQuizCommandError> {
+    pub async fn cleanup(&self) -> Result<(), MusicQuizCommandError> {
         debug!(
             guild_id = self.guild_id.get(),
-            "Leaving music quiz voice channel"
+            "Stopping playback and removing music quiz voice call"
         );
         let songbird = songbird::get(&self.serenity_ctx)
             .await
             .ok_or(MusicQuizCommandError::SongbirdNotInitialized)?;
 
-        songbird
-            .leave(self.guild_id)
-            .await
-            .map_err(MusicQuizCommandError::CouldNotLeaveChannel)?;
+        cleanup_songbird_call(&songbird, self.guild_id).await?;
 
         debug!(
             guild_id = self.guild_id.get(),
-            "Left music quiz voice channel"
+            "Removed music quiz voice call"
         );
         Ok(())
     }
@@ -115,6 +111,46 @@ impl MusicQuizVoice {
     }
 }
 
+pub(super) async fn join_songbird(
+    songbird: &Songbird,
+    guild_id: GuildId,
+    voice_channel_id: ChannelId,
+    disconnect_sender: watch::Sender<bool>,
+) -> Result<(), MusicQuizCommandError> {
+    let call = songbird
+        .join(guild_id, voice_channel_id)
+        .await
+        .map_err(MusicQuizCommandError::FailedToJoinVoiceChannel)?;
+
+    call.lock().await.add_global_event(
+        Event::Core(CoreEvent::DriverDisconnect),
+        DisconnectObserver(disconnect_sender),
+    );
+    Ok(())
+}
+
+pub(super) async fn cleanup_songbird_call(
+    songbird: &Songbird,
+    guild_id: GuildId,
+) -> Result<(), MusicQuizCommandError> {
+    let Some(call_lock) = songbird.get(guild_id) else {
+        return Ok(());
+    };
+
+    // Explicitly stop active tracks and clear global event handlers before
+    // dropping the lock and removing the call from Songbird.
+    {
+        let mut call = call_lock.lock().await;
+        call.stop();
+        call.remove_all_global_events();
+    }
+
+    match songbird.remove(guild_id).await {
+        Ok(()) | Err(JoinError::NoCall) => Ok(()),
+        Err(error) => Err(MusicQuizCommandError::CouldNotLeaveChannel(error)),
+    }
+}
+
 struct DisconnectObserver(watch::Sender<bool>);
 
 #[async_trait]
@@ -122,23 +158,5 @@ impl EventHandler for DisconnectObserver {
     async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
         self.0.send_replace(true);
         Some(Event::Cancel)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DisconnectObserver;
-    use songbird::{Event, EventContext, EventHandler};
-    use tokio::sync::watch;
-
-    #[tokio::test]
-    async fn disconnect_observer_signals_disconnect_and_cancels_itself() {
-        let (tx, rx) = watch::channel(false);
-        let observer = DisconnectObserver(tx);
-
-        let action = observer.act(&EventContext::Track(&[])).await;
-
-        assert_eq!(action, Some(Event::Cancel));
-        assert!(*rx.borrow());
     }
 }

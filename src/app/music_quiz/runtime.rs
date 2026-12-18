@@ -1,6 +1,6 @@
 use super::notifier::MusicQuizNotifier;
 use super::playback::{PlaybackState, wait_until_ended, wait_until_ready};
-use super::supervisor::{CleanupTimeouts, SessionCleanup, SessionSupervisor, WorkerExit};
+use super::supervisor::{CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit};
 use super::voice::MusicQuizVoice;
 use crate::Context;
 use crate::commands::MusicQuizCommandError;
@@ -79,7 +79,7 @@ impl MusicQuizRuntime {
             channel_id,
             quiz: quiz.clone(),
             cleanup,
-            timeouts: CleanupTimeouts::default(),
+            policy: CleanupPolicy::default(),
         }
         .start(
             async move { voice.join(voice_channel_id).await },
@@ -172,8 +172,8 @@ struct RuntimeCleanup {
 
 #[async_trait]
 impl SessionCleanup for RuntimeCleanup {
-    async fn leave_voice(&self) -> Result<(), MusicQuizCommandError> {
-        self.voice.leave().await
+    async fn cleanup_voice(&self) -> Result<(), MusicQuizCommandError> {
+        self.voice.cleanup().await
     }
 
     async fn notify_failure(

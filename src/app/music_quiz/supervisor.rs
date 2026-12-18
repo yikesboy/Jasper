@@ -1,6 +1,8 @@
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::MusicQuizHandle;
-use crate::games::state::{CancellationToken, GameState, GameStateError, SessionId, SessionPhase};
+use crate::games::state::{
+    CancellationToken, GameState, GameStateError, SessionId, SessionPhase, StartClaim,
+};
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
 use std::any::Any;
@@ -12,19 +14,25 @@ use tracing::{error, info, warn};
 
 pub const CLEANUP_LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CLEANUP_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CLEANUP_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+pub const CLEANUP_MAX_ATTEMPTS: usize = 3;
 pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CleanupTimeouts {
-    pub leave: Duration,
-    pub notify: Duration,
+pub(super) struct CleanupPolicy {
+    pub leave_timeout: Duration,
+    pub notify_timeout: Duration,
+    pub retry_backoff: Duration,
+    pub max_attempts: usize,
 }
 
-impl Default for CleanupTimeouts {
+impl Default for CleanupPolicy {
     fn default() -> Self {
         Self {
-            leave: CLEANUP_LEAVE_TIMEOUT,
-            notify: CLEANUP_NOTIFY_TIMEOUT,
+            leave_timeout: CLEANUP_LEAVE_TIMEOUT,
+            notify_timeout: CLEANUP_NOTIFY_TIMEOUT,
+            retry_backoff: CLEANUP_RETRY_BACKOFF,
+            max_attempts: CLEANUP_MAX_ATTEMPTS,
         }
     }
 }
@@ -37,7 +45,7 @@ pub(super) enum WorkerExit {
 
 #[async_trait]
 pub(super) trait SessionCleanup: Send + Sync + 'static {
-    async fn leave_voice(&self) -> Result<(), MusicQuizCommandError>;
+    async fn cleanup_voice(&self) -> Result<(), MusicQuizCommandError>;
     async fn notify_failure(
         &self,
         error: &MusicQuizCommandError,
@@ -70,7 +78,41 @@ impl SessionRegistrationGuard {
 impl Drop for SessionRegistrationGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.game_state.end_session(self.guild_id, self.session_id);
+            // If the supervisor itself was aborted before voice cleanup completed,
+            // reserve the guild for reconciliation instead of permitting conflicting voice calls.
+            self.game_state
+                .mark_cleanup_pending(self.guild_id, self.session_id);
+        }
+    }
+}
+
+struct ReconcileGuard {
+    game_state: Arc<GameState>,
+    guild_id: GuildId,
+    stale_session_id: SessionId,
+    armed: bool,
+}
+
+impl ReconcileGuard {
+    fn new(game_state: Arc<GameState>, guild_id: GuildId, stale_session_id: SessionId) -> Self {
+        Self {
+            game_state,
+            guild_id,
+            stale_session_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReconcileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.game_state
+                .revert_reconciliation_to_pending(self.guild_id, self.stale_session_id);
         }
     }
 }
@@ -107,7 +149,7 @@ struct JoinCleanupContext {
     session_id: SessionId,
     quiz: MusicQuizHandle,
     cleanup: Arc<dyn SessionCleanup>,
-    timeouts: CleanupTimeouts,
+    policy: CleanupPolicy,
 }
 
 struct JoinCleanupGuard(Option<JoinCleanupContext>);
@@ -129,8 +171,8 @@ impl Drop for JoinCleanupGuard {
         };
 
         // Asynchronous voice cleanup cannot be awaited directly inside Drop.
-        // Hand it to a tracked bounded cleanup task, with synchronous registry
-        // fallback if no Tokio runtime is available.
+        // Hand it to a tracked bounded cleanup task, with cleanup-pending
+        // reservation fallback if no Tokio runtime is available.
         if tokio::runtime::Handle::try_current().is_ok() {
             let game_state = Arc::clone(&context.game_state);
             let session_id = context.session_id;
@@ -146,7 +188,7 @@ impl Drop for JoinCleanupGuard {
                     context.session_id,
                     &context.quiz,
                     context.cleanup.as_ref(),
-                    context.timeouts,
+                    context.policy,
                 )
                 .await;
                 reg_guard.disarm();
@@ -154,7 +196,7 @@ impl Drop for JoinCleanupGuard {
         } else {
             context
                 .game_state
-                .end_session(context.guild_id, context.session_id);
+                .mark_cleanup_pending(context.guild_id, context.session_id);
         }
     }
 }
@@ -165,7 +207,7 @@ pub(super) struct SessionSupervisor {
     pub channel_id: ChannelId,
     pub quiz: MusicQuizHandle,
     pub cleanup: Arc<dyn SessionCleanup>,
-    pub timeouts: CleanupTimeouts,
+    pub policy: CleanupPolicy,
 }
 
 impl SessionSupervisor {
@@ -185,17 +227,39 @@ impl SessionSupervisor {
             channel_id,
             quiz,
             cleanup,
-            timeouts,
+            policy,
         } = self;
 
-        let session = game_state
-            .start_quiz(guild_id, channel_id, quiz.clone())
-            .map_err(|error| match error {
-                GameStateError::GameAlreadyActiveInServer => {
-                    MusicQuizCommandError::GameAlreadyRunningInGuild
+        let session = match game_state
+            .claim_for_start(guild_id, channel_id, quiz.clone())
+            .map_err(map_game_state_error)?
+        {
+            StartClaim::Started(session) => session,
+            StartClaim::NeedsReconciliation(stale_session_id) => {
+                let mut reconcile_guard =
+                    ReconcileGuard::new(Arc::clone(&game_state), guild_id, stale_session_id);
+                if !reconcile_voice_cleanup(
+                    guild_id,
+                    stale_session_id,
+                    cleanup.as_ref(),
+                    policy.leave_timeout,
+                )
+                .await
+                {
+                    return Err(MusicQuizCommandError::VoiceCleanupPending);
                 }
-                GameStateError::ShuttingDown => MusicQuizCommandError::ServiceShuttingDown,
-            })?;
+                let session = game_state
+                    .complete_reconciliation_and_start(
+                        guild_id,
+                        stale_session_id,
+                        channel_id,
+                        quiz.clone(),
+                    )
+                    .map_err(map_game_state_error)?;
+                reconcile_guard.disarm();
+                session
+            }
+        };
 
         let mut join_guard = JoinCleanupGuard::new(JoinCleanupContext {
             game_state: Arc::clone(&game_state),
@@ -203,7 +267,7 @@ impl SessionSupervisor {
             session_id: session.session_id,
             quiz: quiz.clone(),
             cleanup: Arc::clone(&cleanup),
-            timeouts,
+            policy,
         });
 
         let join_result = tokio::select! {
@@ -219,7 +283,7 @@ impl SessionSupervisor {
                 session.session_id,
                 &quiz,
                 cleanup.as_ref(),
-                timeouts,
+                policy,
             )
             .await;
             join_guard.disarm();
@@ -234,11 +298,21 @@ impl SessionSupervisor {
             session.session_id,
             quiz,
             cleanup,
-            timeouts,
+            policy,
             worker_future,
         );
 
         Ok(session.session_id)
+    }
+}
+
+fn map_game_state_error(error: GameStateError) -> MusicQuizCommandError {
+    match error {
+        GameStateError::GameAlreadyActiveInServer => {
+            MusicQuizCommandError::GameAlreadyRunningInGuild
+        }
+        GameStateError::CleanupPending => MusicQuizCommandError::VoiceCleanupPending,
+        GameStateError::ShuttingDown => MusicQuizCommandError::ServiceShuttingDown,
     }
 }
 
@@ -248,7 +322,7 @@ fn spawn_supervised_session<F>(
     session_id: SessionId,
     quiz: MusicQuizHandle,
     cleanup: Arc<dyn SessionCleanup>,
-    timeouts: CleanupTimeouts,
+    policy: CleanupPolicy,
     worker_future: F,
 ) where
     F: Future<Output = WorkerExit> + Send + 'static,
@@ -268,7 +342,7 @@ fn spawn_supervised_session<F>(
             session_id,
             &quiz,
             cleanup.as_ref(),
-            timeouts,
+            policy,
         )
         .await;
         reg_guard.disarm();
@@ -287,8 +361,13 @@ fn spawn_supervised_session<F>(
                     session_id = session_id.get(),
                     "Music quiz stopped due to cancellation"
                 );
-                notify_cancelled_bounded(guild_id, session_id, cleanup.as_ref(), timeouts.notify)
-                    .await;
+                notify_cancelled_bounded(
+                    guild_id,
+                    session_id,
+                    cleanup.as_ref(),
+                    policy.notify_timeout,
+                )
+                .await;
             }
             Ok(WorkerExit::Failed(error)) => {
                 error!(
@@ -302,7 +381,7 @@ fn spawn_supervised_session<F>(
                     session_id,
                     cleanup.as_ref(),
                     &error,
-                    timeouts.notify,
+                    policy.notify_timeout,
                 )
                 .await;
             }
@@ -319,7 +398,7 @@ fn spawn_supervised_session<F>(
                     session_id,
                     cleanup.as_ref(),
                     &MusicQuizCommandError::RuntimePanicked,
-                    timeouts.notify,
+                    policy.notify_timeout,
                 )
                 .await;
             }
@@ -329,11 +408,51 @@ fn spawn_supervised_session<F>(
                     session_id = session_id.get(),
                     "Music quiz worker task was aborted"
                 );
-                notify_cancelled_bounded(guild_id, session_id, cleanup.as_ref(), timeouts.notify)
-                    .await;
+                notify_cancelled_bounded(
+                    guild_id,
+                    session_id,
+                    cleanup.as_ref(),
+                    policy.notify_timeout,
+                )
+                .await;
             }
         }
     });
+}
+
+async fn reconcile_voice_cleanup(
+    guild_id: GuildId,
+    stale_session_id: SessionId,
+    cleanup: &dyn SessionCleanup,
+    leave_timeout: Duration,
+) -> bool {
+    match tokio::time::timeout(leave_timeout, cleanup.cleanup_voice()).await {
+        Ok(Ok(())) => {
+            info!(
+                guild_id = guild_id.get(),
+                stale_session_id = stale_session_id.get(),
+                "Reconciled pending music quiz voice cleanup"
+            );
+            true
+        }
+        Ok(Err(error)) => {
+            warn!(
+                guild_id = guild_id.get(),
+                stale_session_id = stale_session_id.get(),
+                error = %error,
+                "Pending music quiz voice cleanup reconciliation failed"
+            );
+            false
+        }
+        Err(_) => {
+            warn!(
+                guild_id = guild_id.get(),
+                stale_session_id = stale_session_id.get(),
+                "Pending music quiz voice cleanup reconciliation timed out"
+            );
+            false
+        }
+    }
 }
 
 async fn cleanup_session(
@@ -342,32 +461,54 @@ async fn cleanup_session(
     session_id: SessionId,
     quiz: &MusicQuizHandle,
     cleanup: &dyn SessionCleanup,
-    timeouts: CleanupTimeouts,
-) {
+    policy: CleanupPolicy,
+) -> bool {
     game_state.set_session_phase(guild_id, session_id, SessionPhase::CleaningUp);
     // Freeze any unfinished round before awaiting external voice cleanup.
     let _ = quiz.close_round().await;
 
-    match tokio::time::timeout(timeouts.leave, cleanup.leave_voice()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            warn!(
-                guild_id = guild_id.get(),
-                session_id = session_id.get(),
-                error = %error,
-                "Failed to leave voice channel during music quiz cleanup"
-            );
+    let max_attempts = policy.max_attempts.max(1);
+    for attempt in 1..=max_attempts {
+        match tokio::time::timeout(policy.leave_timeout, cleanup.cleanup_voice()).await {
+            Ok(Ok(())) => {
+                game_state.end_session(guild_id, session_id);
+                return true;
+            }
+            Ok(Err(error)) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    session_id = session_id.get(),
+                    attempt,
+                    max_attempts,
+                    error = %error,
+                    "Failed to clean up voice call during music quiz cleanup"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    session_id = session_id.get(),
+                    attempt,
+                    max_attempts,
+                    "Timed out cleaning up voice call during music quiz cleanup"
+                );
+            }
         }
-        Err(_) => {
-            warn!(
-                guild_id = guild_id.get(),
-                session_id = session_id.get(),
-                "Timed out leaving voice channel during music quiz cleanup"
-            );
+
+        if attempt < max_attempts {
+            let factor = 1_u32 << (attempt - 1).min(4);
+            tokio::time::sleep(policy.retry_backoff.saturating_mul(factor)).await;
         }
     }
 
-    game_state.end_session(guild_id, session_id);
+    error!(
+        guild_id = guild_id.get(),
+        session_id = session_id.get(),
+        max_attempts,
+        "Voice cleanup did not succeed after bounded retries; reserving guild until reconciled"
+    );
+    game_state.mark_cleanup_pending(guild_id, session_id);
+    false
 }
 
 async fn notify_failure_bounded(
