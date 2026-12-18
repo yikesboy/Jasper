@@ -1,5 +1,6 @@
 use super::error::ItunesClientError;
 use super::models::ItunesSearchResponse;
+use crate::services::http::{MetadataHttpTimeouts, build_metadata_client};
 use reqwest::Client;
 use tracing::debug;
 use url::Url;
@@ -45,8 +46,13 @@ pub struct ItunesClient {
 
 impl ItunesClient {
     const BASE_URL: &'static str = "https://itunes.apple.com";
+
     pub fn new(base_url: Option<&str>) -> Self {
-        let client = Client::new();
+        Self::with_timeouts(base_url, MetadataHttpTimeouts::default())
+    }
+
+    pub(crate) fn with_timeouts(base_url: Option<&str>, timeouts: MetadataHttpTimeouts) -> Self {
+        let client = build_metadata_client(timeouts);
         let base_url = base_url.unwrap_or(Self::BASE_URL).to_string();
 
         Self {
@@ -110,3 +116,7 @@ impl ItunesClient {
         )))
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;
