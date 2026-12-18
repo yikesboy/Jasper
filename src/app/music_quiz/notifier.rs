@@ -3,6 +3,7 @@ use crate::games::music_quiz::{MusicQuizHandle, handle::RoundCompletion};
 use serenity::all::{ChannelId, CreateEmbed, CreateMessage, UserId};
 use serenity::client::Context as SerenityContext;
 
+#[derive(Clone)]
 pub struct MusicQuizNotifier {
     serenity_ctx: SerenityContext,
     response_channel_id: ChannelId,
@@ -119,6 +120,23 @@ impl MusicQuizNotifier {
                         .title("❌ Music Quiz Failed")
                         .description(format!("An error occurred: {}", error))
                         .color(0xe74c3c),
+                ),
+            )
+            .await
+            .map_err(|error| MusicQuizCommandError::SendingMessageFailed(Box::new(error)))?;
+
+        Ok(())
+    }
+
+    pub async fn send_cancelled(&self) -> Result<(), MusicQuizCommandError> {
+        self.response_channel_id
+            .send_message(
+                &self.serenity_ctx.http,
+                CreateMessage::new().embed(
+                    CreateEmbed::new()
+                        .title("🛑 Music Quiz Stopped")
+                        .description("The music quiz was stopped.")
+                        .color(0x95a5a6),
                 ),
             )
             .await
