@@ -160,3 +160,7 @@ impl EventHandler for DisconnectObserver {
         Some(Event::Cancel)
     }
 }
+
+#[cfg(test)]
+#[path = "voice_tests.rs"]
+mod tests;
