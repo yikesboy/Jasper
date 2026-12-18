@@ -121,6 +121,10 @@ impl MusicQuizSession {
         self.total_rounds
     }
 
+    pub fn is_participant(&self, user_id: UserId) -> bool {
+        self.participants.contains(&user_id)
+    }
+
     pub fn add_score(&mut self, user_id: UserId, points: u32) {
         *self.scores.entry(user_id).or_insert(0) += points;
     }

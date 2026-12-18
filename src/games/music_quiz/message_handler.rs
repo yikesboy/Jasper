@@ -17,7 +17,7 @@ pub async fn handle_message(
                 user_id = msg.author.id.get(),
                 message_id = msg.id.get(),
                 error = %error,
-                "Ignoring music quiz guess because no round is currently active"
+                "Ignoring ineligible or inactive music quiz guess"
             );
             return Ok(());
         }
