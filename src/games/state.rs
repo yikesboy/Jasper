@@ -61,6 +61,7 @@ impl CancellationToken {
         if *receiver.borrow_and_update() {
             return;
         }
+        // Only Err if all senders drop; treat channel closure as cancelled.
         let _ = receiver.wait_for(|cancelled| *cancelled).await;
     }
 }
@@ -107,12 +108,38 @@ pub struct GameState {
     tasks: Arc<Mutex<HashMap<SessionId, JoinHandle<()>>>>,
 }
 
+enum GuildSessionState {
+    Starting(MusicQuizHandle),
+    Running(MusicQuizHandle),
+    CleaningUp,
+    CleanupPending,
+    Reconciling,
+}
+
+impl GuildSessionState {
+    fn phase(&self) -> SessionPhase {
+        match self {
+            Self::Starting(_) => SessionPhase::Starting,
+            Self::Running(_) => SessionPhase::Running,
+            Self::CleaningUp => SessionPhase::CleaningUp,
+            Self::CleanupPending => SessionPhase::CleanupPending,
+            Self::Reconciling => SessionPhase::Reconciling,
+        }
+    }
+
+    fn active_quiz(&self) -> Option<MusicQuizHandle> {
+        match self {
+            Self::Starting(quiz) | Self::Running(quiz) => Some(quiz.clone()),
+            Self::CleaningUp | Self::CleanupPending | Self::Reconciling => None,
+        }
+    }
+}
+
 struct GuildMusicQuiz {
     session_id: SessionId,
     channel_id: ChannelId,
-    quiz: Option<MusicQuizHandle>,
+    state: GuildSessionState,
     cancel: CancellationToken,
-    phase: SessionPhase,
 }
 
 struct TaskUntrackGuard {
@@ -126,6 +153,15 @@ impl Drop for TaskUntrackGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.session_id);
+    }
+}
+
+fn occupied_phase_error(phase: SessionPhase) -> GameStateError {
+    match phase {
+        SessionPhase::CleaningUp | SessionPhase::CleanupPending | SessionPhase::Reconciling => {
+            GameStateError::CleanupPending
+        }
+        SessionPhase::Starting | SessionPhase::Running => GameStateError::GameAlreadyActiveInServer,
     }
 }
 
@@ -149,6 +185,22 @@ impl GameState {
         }
     }
 
+    fn new_starting_entry(
+        &self,
+        channel_id: ChannelId,
+        quiz: MusicQuizHandle,
+    ) -> (GuildMusicQuiz, SessionHandle) {
+        let session_id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
+        let cancel = CancellationToken::new();
+        let entry = GuildMusicQuiz {
+            session_id,
+            channel_id,
+            state: GuildSessionState::Starting(quiz),
+            cancel: cancel.clone(),
+        };
+        (entry, SessionHandle { session_id, cancel })
+    }
+
     pub fn start_quiz(
         &self,
         guild_id: GuildId,
@@ -159,38 +211,22 @@ impl GameState {
             return Err(GameStateError::ShuttingDown);
         }
 
-        let session_id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
-        let cancel = CancellationToken::new();
-
-        match self.games.entry(guild_id) {
-            Entry::Occupied(entry) => {
-                return Err(match entry.get().phase {
-                    SessionPhase::CleaningUp
-                    | SessionPhase::CleanupPending
-                    | SessionPhase::Reconciling => GameStateError::CleanupPending,
-                    SessionPhase::Starting | SessionPhase::Running => {
-                        GameStateError::GameAlreadyActiveInServer
-                    }
-                });
-            }
+        let handle = match self.games.entry(guild_id) {
+            Entry::Occupied(entry) => return Err(occupied_phase_error(entry.get().state.phase())),
             Entry::Vacant(entry) => {
-                entry.insert(GuildMusicQuiz {
-                    session_id,
-                    channel_id,
-                    quiz: Some(quiz),
-                    cancel: cancel.clone(),
-                    phase: SessionPhase::Starting,
-                });
+                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                entry.insert(guild_entry);
+                handle
             }
-        }
+        };
 
         // Re-check after insert so a concurrent shutdown cannot leave an uncancelled entry behind.
         if self.shutting_down.load(Ordering::Acquire) {
-            self.end_session(guild_id, session_id);
+            self.end_session(guild_id, handle.session_id);
             return Err(GameStateError::ShuttingDown);
         }
 
-        Ok(SessionHandle { session_id, cancel })
+        Ok(handle)
     }
 
     pub fn claim_for_start(
@@ -203,40 +239,27 @@ impl GameState {
             return Err(GameStateError::ShuttingDown);
         }
 
-        let session_id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
-        let cancel = CancellationToken::new();
-
-        let claim = match self.games.entry(guild_id) {
-            Entry::Occupied(mut entry) => match entry.get().phase {
+        let handle = match self.games.entry(guild_id) {
+            Entry::Occupied(mut entry) => match entry.get().state.phase() {
                 SessionPhase::CleanupPending => {
-                    entry.get_mut().phase = SessionPhase::Reconciling;
+                    entry.get_mut().state = GuildSessionState::Reconciling;
                     return Ok(StartClaim::NeedsReconciliation(entry.get().session_id));
                 }
-                SessionPhase::CleaningUp | SessionPhase::Reconciling => {
-                    return Err(GameStateError::CleanupPending);
-                }
-                SessionPhase::Starting | SessionPhase::Running => {
-                    return Err(GameStateError::GameAlreadyActiveInServer);
-                }
+                phase => return Err(occupied_phase_error(phase)),
             },
             Entry::Vacant(entry) => {
-                entry.insert(GuildMusicQuiz {
-                    session_id,
-                    channel_id,
-                    quiz: Some(quiz),
-                    cancel: cancel.clone(),
-                    phase: SessionPhase::Starting,
-                });
-                StartClaim::Started(SessionHandle { session_id, cancel })
+                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                entry.insert(guild_entry);
+                handle
             }
         };
 
         if self.shutting_down.load(Ordering::Acquire) {
-            self.end_session(guild_id, session_id);
+            self.end_session(guild_id, handle.session_id);
             return Err(GameStateError::ShuttingDown);
         }
 
-        Ok(claim)
+        Ok(StartClaim::Started(handle))
     }
 
     pub fn complete_reconciliation_and_start(
@@ -251,49 +274,29 @@ impl GameState {
             return Err(GameStateError::ShuttingDown);
         }
 
-        let session_id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
-        let cancel = CancellationToken::new();
-
-        match self.games.entry(guild_id) {
+        let handle = match self.games.entry(guild_id) {
             Entry::Occupied(mut entry)
                 if entry.get().session_id == stale_session_id
-                    && entry.get().phase == SessionPhase::Reconciling =>
+                    && entry.get().state.phase() == SessionPhase::Reconciling =>
             {
-                entry.insert(GuildMusicQuiz {
-                    session_id,
-                    channel_id,
-                    quiz: Some(quiz),
-                    cancel: cancel.clone(),
-                    phase: SessionPhase::Starting,
-                });
+                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                entry.insert(guild_entry);
+                handle
             }
-            Entry::Occupied(entry) => {
-                return Err(match entry.get().phase {
-                    SessionPhase::CleaningUp
-                    | SessionPhase::CleanupPending
-                    | SessionPhase::Reconciling => GameStateError::CleanupPending,
-                    SessionPhase::Starting | SessionPhase::Running => {
-                        GameStateError::GameAlreadyActiveInServer
-                    }
-                });
-            }
+            Entry::Occupied(entry) => return Err(occupied_phase_error(entry.get().state.phase())),
             Entry::Vacant(entry) => {
-                entry.insert(GuildMusicQuiz {
-                    session_id,
-                    channel_id,
-                    quiz: Some(quiz),
-                    cancel: cancel.clone(),
-                    phase: SessionPhase::Starting,
-                });
+                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                entry.insert(guild_entry);
+                handle
             }
-        }
+        };
 
         if self.shutting_down.load(Ordering::Acquire) {
-            self.end_session(guild_id, session_id);
+            self.end_session(guild_id, handle.session_id);
             return Err(GameStateError::ShuttingDown);
         }
 
-        Ok(SessionHandle { session_id, cancel })
+        Ok(handle)
     }
 
     pub fn revert_reconciliation_to_pending(
@@ -303,9 +306,30 @@ impl GameState {
     ) -> bool {
         if let Some(mut entry) = self.games.get_mut(&guild_id)
             && entry.session_id == stale_session_id
-            && entry.phase == SessionPhase::Reconciling
+            && entry.state.phase() == SessionPhase::Reconciling
         {
-            entry.phase = SessionPhase::CleanupPending;
+            entry.state = GuildSessionState::CleanupPending;
+            return true;
+        }
+        false
+    }
+
+    pub fn mark_running(&self, guild_id: GuildId, session_id: SessionId) -> bool {
+        if let Some(mut entry) = self.games.get_mut(&guild_id)
+            && entry.session_id == session_id
+            && let Some(quiz) = entry.state.active_quiz()
+        {
+            entry.state = GuildSessionState::Running(quiz);
+            return true;
+        }
+        false
+    }
+
+    pub fn mark_cleaning_up(&self, guild_id: GuildId, session_id: SessionId) -> bool {
+        if let Some(mut entry) = self.games.get_mut(&guild_id)
+            && entry.session_id == session_id
+        {
+            entry.state = GuildSessionState::CleaningUp;
             return true;
         }
         false
@@ -315,29 +339,7 @@ impl GameState {
         if let Some(mut entry) = self.games.get_mut(&guild_id)
             && entry.session_id == session_id
         {
-            entry.phase = SessionPhase::CleanupPending;
-            entry.quiz = None;
-            return true;
-        }
-        false
-    }
-
-    pub fn set_session_phase(
-        &self,
-        guild_id: GuildId,
-        session_id: SessionId,
-        phase: SessionPhase,
-    ) -> bool {
-        if let Some(mut entry) = self.games.get_mut(&guild_id)
-            && entry.session_id == session_id
-        {
-            entry.phase = phase;
-            if matches!(
-                phase,
-                SessionPhase::CleaningUp | SessionPhase::CleanupPending
-            ) {
-                entry.quiz = None;
-            }
+            entry.state = GuildSessionState::CleanupPending;
             return true;
         }
         false
@@ -347,7 +349,7 @@ impl GameState {
         self.games.get(&guild_id).map(|entry| SessionStatus {
             session_id: entry.session_id,
             channel_id: entry.channel_id,
-            phase: entry.phase,
+            phase: entry.state.phase(),
             cancelled: entry.cancel.is_cancelled(),
         })
     }
@@ -378,11 +380,8 @@ impl GameState {
         let quiz = self
             .games
             .get(&guild_id)
-            .filter(|entry| {
-                entry.channel_id == msg.channel_id
-                    && matches!(entry.phase, SessionPhase::Starting | SessionPhase::Running)
-            })
-            .and_then(|entry| entry.quiz.clone());
+            .filter(|entry| entry.channel_id == msg.channel_id)
+            .and_then(|entry| entry.state.active_quiz());
         if let Some(quiz) = quiz {
             games::music_quiz::message_handler::handle_message(http, msg, &quiz).await?;
         }
@@ -459,15 +458,13 @@ impl GameState {
                         session_id = session_id.get(),
                         "Timed out draining music quiz session task; aborting remaining tasks"
                     );
-                    handle.abort();
-                    let _ = timeout(Duration::from_millis(200), handle).await;
+                    abort_and_wait(session_id, handle).await;
                     for (other_id, other_handle) in iter {
                         warn!(
                             session_id = other_id.get(),
                             "Aborting music quiz session task after shutdown timeout"
                         );
-                        other_handle.abort();
-                        let _ = timeout(Duration::from_millis(200), other_handle).await;
+                        abort_and_wait(other_id, other_handle).await;
                     }
                     break;
                 }
@@ -486,8 +483,7 @@ impl GameState {
                         session_id = session_id.get(),
                         "Aborting late music quiz cleanup task after shutdown timeout"
                     );
-                    handle.abort();
-                    let _ = timeout(Duration::from_millis(200), handle).await;
+                    abort_and_wait(session_id, handle).await;
                 }
                 break;
             }
@@ -497,6 +493,16 @@ impl GameState {
             self.cancel_all();
             self.games.clear();
         }
+    }
+}
+
+async fn abort_and_wait(session_id: SessionId, handle: JoinHandle<()>) {
+    handle.abort();
+    if timeout(Duration::from_millis(200), handle).await.is_err() {
+        warn!(
+            session_id = session_id.get(),
+            "Aborted music quiz task did not unwind within shutdown grace period"
+        );
     }
 }
 

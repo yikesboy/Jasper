@@ -1,8 +1,6 @@
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::MusicQuizHandle;
-use crate::games::state::{
-    CancellationToken, GameState, GameStateError, SessionId, SessionPhase, StartClaim,
-};
+use crate::games::state::{CancellationToken, GameState, GameStateError, SessionId, StartClaim};
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
 use std::any::Any;
@@ -124,12 +122,13 @@ impl<T> AbortOnDrop<T> {
         Self(Some(handle))
     }
 
-    async fn join(&mut self) -> Result<T, tokio::task::JoinError> {
-        let handle = self
-            .0
-            .as_mut()
-            .expect("worker handle awaited after completion");
-        let result = handle.await;
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        // Keep the JoinHandle stored in self.0 across `.await` so Drop still
+        // aborts the worker if the supervisor task is cancelled mid-await.
+        let result = match self.0.as_mut() {
+            Some(handle) => handle.await,
+            None => unreachable!("AbortOnDrop always holds a JoinHandle until join or Drop"),
+        };
         self.0 = None;
         result
     }
@@ -331,9 +330,9 @@ fn spawn_supervised_session<F>(
     game_state.spawn_session_task(session_id, async move {
         let mut reg_guard =
             SessionRegistrationGuard::new(Arc::clone(&supervisor_state), guild_id, session_id);
-        supervisor_state.set_session_phase(guild_id, session_id, SessionPhase::Running);
+        supervisor_state.mark_running(guild_id, session_id);
 
-        let mut worker = AbortOnDrop::new(tokio::spawn(worker_future));
+        let worker = AbortOnDrop::new(tokio::spawn(worker_future));
         let exit = worker.join().await;
 
         cleanup_session(
@@ -463,7 +462,7 @@ async fn cleanup_session(
     cleanup: &dyn SessionCleanup,
     policy: CleanupPolicy,
 ) -> bool {
-    game_state.set_session_phase(guild_id, session_id, SessionPhase::CleaningUp);
+    game_state.mark_cleaning_up(guild_id, session_id);
     // Freeze any unfinished round before awaiting external voice cleanup.
     let _ = quiz.close_round().await;
 

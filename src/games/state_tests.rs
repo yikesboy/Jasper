@@ -220,7 +220,13 @@ async fn pending_http_allows_registry_writes(correct_guess: bool, http_failure: 
         .unwrap();
     server.await.unwrap();
 
-    let active = state.games.get(&guild_id).unwrap().quiz.clone().unwrap();
+    let active = state
+        .games
+        .get(&guild_id)
+        .unwrap()
+        .state
+        .active_quiz()
+        .unwrap();
     assert_eq!(
         active.round_completion().await.unwrap().track_name,
         "Replacement"
@@ -273,7 +279,7 @@ async fn end_session_only_removes_matching_session_id() {
         state.session_status(guild_id).unwrap().phase,
         SessionPhase::Starting
     );
-    assert!(state.set_session_phase(guild_id, first.session_id, SessionPhase::Running));
+    assert!(state.mark_running(guild_id, first.session_id));
     assert_eq!(
         state.session_status(guild_id).unwrap().phase,
         SessionPhase::Running
@@ -288,7 +294,7 @@ async fn end_session_only_removes_matching_session_id() {
     assert_ne!(first.session_id, second.session_id);
 
     // Stale cleanup for the first session must neither mutate nor evict the second.
-    assert!(!state.set_session_phase(guild_id, first.session_id, SessionPhase::CleaningUp));
+    assert!(!state.mark_cleaning_up(guild_id, first.session_id));
     assert!(!state.end_session(guild_id, first.session_id));
     assert_eq!(
         state.session_status(guild_id).unwrap().session_id,

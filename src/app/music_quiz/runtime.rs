@@ -119,8 +119,7 @@ impl MusicQuizRuntime {
         tracks: Vec<QuizTrack>,
     ) -> Result<(), MusicQuizCommandError> {
         for track in tracks {
-            let preview_url = track.preview_url().clone();
-            let mut playback = self.voice.play_preview(&preview_url).await?;
+            let mut playback = self.voice.play_preview(track.preview_url()).await?;
             let ready_at =
                 wait_until_ready(&mut playback.state, &mut playback.disconnected).await?;
             // Until readiness there is no new round; the previous round stays closed.
