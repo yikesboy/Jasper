@@ -1,12 +1,13 @@
 use super::{
-    PlaybackState, RoundEndReason, wait_for_playback_round, wait_for_round_completion_or_timeout,
+    PlaybackState, RoundEndReason, resolve_voice_membership, wait_for_playback_round,
+    wait_for_round_completion_or_timeout,
 };
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::{
     MusicQuizError, MusicQuizHandle, QuizTrack,
     quiz::{GuessOutcome, MusicQuiz},
 };
-use serenity::all::UserId;
+use serenity::all::{ChannelId, Guild, Member, UserId, VoiceState};
 use std::time::Duration;
 use tokio::{
     sync::watch,
@@ -323,5 +324,79 @@ async fn playback_events_lost_mid_round_closes_round_and_returns_error() {
     assert!(matches!(
         handle.guess(UserId::new(1), "Toto Africa").await,
         Err(MusicQuizError::RoundClosed)
+    ));
+}
+
+fn guild_with_voice_members(members: &[(u64, bool, Option<u64>)]) -> Guild {
+    let mut guild = Guild::default();
+    for &(user_id, is_bot, channel_id) in members {
+        let uid = UserId::new(user_id);
+        let mut member = Member::default();
+        member.user.id = uid;
+        member.user.bot = is_bot;
+        guild.members.insert(uid, member);
+
+        if let Some(cid) = channel_id {
+            let mut voice_state: VoiceState = serde_json::from_value(serde_json::json!({
+                "user_id": user_id.to_string(),
+                "channel_id": cid.to_string(),
+                "session_id": format!("sess-{user_id}"),
+                "deaf": false,
+                "mute": false,
+                "self_deaf": false,
+                "self_mute": false,
+                "self_video": false,
+                "suppress": false
+            }))
+            .unwrap();
+            voice_state.user_id = uid;
+            voice_state.channel_id = Some(ChannelId::new(cid));
+            guild.voice_states.insert(uid, voice_state);
+        }
+    }
+    guild
+}
+
+#[test]
+fn revalidation_tracks_caller_move_and_updated_human_roster_during_preparation() {
+    let caller = UserId::new(1);
+    let mut guild = guild_with_voice_members(&[
+        (1, false, Some(10)),
+        (2, false, Some(10)),
+        (99, true, Some(10)),
+        (3, false, Some(20)),
+    ]);
+
+    let initial = resolve_voice_membership(&guild, caller).unwrap();
+    assert_eq!(initial.voice_channel_id, ChannelId::new(10));
+    let mut initial_ids = initial.participants;
+    initial_ids.sort();
+    assert_eq!(initial_ids, vec![UserId::new(1), UserId::new(2)]);
+
+    // Simulate caller moving from channel 10 to channel 20 while preparation is running.
+    guild.voice_states.get_mut(&caller).unwrap().channel_id = Some(ChannelId::new(20));
+
+    let revalidated = resolve_voice_membership(&guild, caller).unwrap();
+    assert_eq!(revalidated.voice_channel_id, ChannelId::new(20));
+    let mut updated_ids = revalidated.participants;
+    updated_ids.sort();
+    assert_eq!(updated_ids, vec![UserId::new(1), UserId::new(3)]);
+}
+
+#[test]
+fn revalidation_rejects_caller_who_left_voice_or_bot_only_channel() {
+    let caller = UserId::new(1);
+    let mut guild = guild_with_voice_members(&[(1, false, Some(10))]);
+    guild.voice_states.remove(&caller);
+
+    assert!(matches!(
+        resolve_voice_membership(&guild, caller).unwrap_err(),
+        MusicQuizCommandError::UserNotInVoiceChannel
+    ));
+
+    let bot_only_guild = guild_with_voice_members(&[(1, true, Some(10))]);
+    assert!(matches!(
+        resolve_voice_membership(&bot_only_guild, caller).unwrap_err(),
+        MusicQuizCommandError::TooFewUsersInChannel { actual: 0 }
     ));
 }

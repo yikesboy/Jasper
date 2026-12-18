@@ -2,9 +2,10 @@ use super::{
     CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit, reserve_for_preparation,
     run_cancellable_preparation,
 };
+use crate::app::music_quiz::runtime::stop_reason_to_worker_exit;
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::{MusicQuizError, MusicQuizHandle, QuizTrack, quiz::MusicQuiz};
-use crate::games::state::{GameState, SessionPhase};
+use crate::games::state::{GameState, SessionPhase, StopReason, VoiceStateChange};
 use serenity::all::{ChannelId, GuildId, UserId};
 use serenity::async_trait;
 use std::sync::{
@@ -926,9 +927,12 @@ async fn concurrent_starts_in_same_guild_reserve_exactly_one_preparation_owner()
                 cleanup,
                 policy: CleanupPolicy::default(),
             }
-            .start_with_reservation(reservation, async { Ok(()) }, |_cancel| async {
-                WorkerExit::Completed
-            })
+            .start_with_reservation(
+                reservation,
+                ChannelId::new(501),
+                async { Ok(()) },
+                |_cancel| async { WorkerExit::Completed },
+            )
             .await
         }));
     }
@@ -988,10 +992,15 @@ async fn request_during_running_game_is_rejected_before_preparation_and_cannot_l
         cleanup: cleanup.clone(),
         policy: CleanupPolicy::default(),
     }
-    .start_with_reservation(reservation, async { Ok(()) }, |_cancel| async move {
-        let _ = finish_rx.await;
-        WorkerExit::Completed
-    })
+    .start_with_reservation(
+        reservation,
+        ChannelId::new(502),
+        async { Ok(()) },
+        |_cancel| async move {
+            let _ = finish_rx.await;
+            WorkerExit::Completed
+        },
+    )
     .await
     .unwrap();
 
@@ -1075,10 +1084,15 @@ async fn global_preparation_limit_caps_concurrent_guilds_and_releases_permits() 
         cleanup: cleanup.clone(),
         policy: CleanupPolicy::default(),
     }
-    .start_with_reservation(res_1, async { Ok(()) }, |_cancel| async move {
-        let _ = finish_1_rx.await;
-        WorkerExit::Completed
-    })
+    .start_with_reservation(
+        res_1,
+        ChannelId::new(510),
+        async { Ok(()) },
+        |_cancel| async move {
+            let _ = finish_1_rx.await;
+            WorkerExit::Completed
+        },
+    )
     .await
     .unwrap();
     assert_eq!(game_state.available_preparation_permits(), 1);
@@ -1220,4 +1234,290 @@ async fn cleanup_pending_is_reconciled_before_preparation_reservation() {
     drop(reservation);
     assert!(game_state.session_status(guild_id).is_none());
     assert_eq!(game_state.available_preparation_permits(), 4);
+}
+
+#[tokio::test]
+async fn bot_kick_move_and_server_mute_during_round_abort_and_clean_up() {
+    let bot_id = UserId::new(999);
+    let voice_channel_id = ChannelId::new(550);
+
+    let cases = [
+        (
+            VoiceStateChange {
+                user_id: bot_id,
+                old_channel_id: Some(voice_channel_id),
+                new_channel_id: None,
+                server_muted: false,
+                suppressed: false,
+            },
+            StopReason::BotDisconnected,
+            MusicQuizCommandError::PlaybackDisconnected.to_string(),
+        ),
+        (
+            VoiceStateChange {
+                user_id: bot_id,
+                old_channel_id: Some(voice_channel_id),
+                new_channel_id: Some(ChannelId::new(551)),
+                server_muted: false,
+                suppressed: false,
+            },
+            StopReason::BotMoved,
+            MusicQuizCommandError::BotMovedFromVoiceChannel.to_string(),
+        ),
+        (
+            VoiceStateChange {
+                user_id: bot_id,
+                old_channel_id: Some(voice_channel_id),
+                new_channel_id: Some(voice_channel_id),
+                server_muted: true,
+                suppressed: false,
+            },
+            StopReason::BotServerMuted,
+            MusicQuizCommandError::BotServerMuted.to_string(),
+        ),
+    ];
+
+    for (idx, (change, expected_reason, expected_error)) in cases.into_iter().enumerate() {
+        let game_state = Arc::new(GameState::new());
+        let guild_id = GuildId::new(600 + idx as u64);
+        let text_channel_id = ChannelId::new(700 + idx as u64);
+        let quiz = quiz_with_open_round().await;
+        let cleanup = FakeCleanup::new();
+        let (started_tx, started_rx) = oneshot::channel();
+
+        let reservation = reserve_for_preparation(
+            &game_state,
+            guild_id,
+            text_channel_id,
+            cleanup.as_ref(),
+            CleanupPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        SessionSupervisor {
+            game_state: Arc::clone(&game_state),
+            guild_id,
+            channel_id: text_channel_id,
+            quiz: quiz.clone(),
+            cleanup: cleanup.clone(),
+            policy: CleanupPolicy::default(),
+        }
+        .start_with_reservation(
+            reservation,
+            voice_channel_id,
+            async { Ok(()) },
+            move |cancel| async move {
+                let _ = started_tx.send(());
+                let reason = cancel.wait_for_stop().await;
+                stop_reason_to_worker_exit(reason)
+            },
+        )
+        .await
+        .unwrap();
+
+        started_rx.await.unwrap();
+        assert_eq!(
+            game_state.handle_voice_state_update(guild_id, bot_id, change, Some(2)),
+            Some(expected_reason)
+        );
+
+        wait_until_idle(&game_state).await;
+        assert!(game_state.session_status(guild_id).is_none());
+        assert_eq!(cleanup.leave_calls(), 1);
+        assert_eq!(cleanup.failures(), vec![expected_error]);
+        assert!(matches!(
+            quiz.guess(UserId::new(1), "Toto Africa").await,
+            Err(MusicQuizError::RoundClosed)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn empty_voice_channel_aborts_while_non_empty_departure_keeps_running() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(620);
+    let text_channel_id = ChannelId::new(720);
+    let voice_channel_id = ChannelId::new(560);
+    let bot_id = UserId::new(999);
+    let quiz = quiz_with_open_round().await;
+    let cleanup = FakeCleanup::new();
+    let (started_tx, started_rx) = oneshot::channel();
+
+    let reservation = reserve_for_preparation(
+        &game_state,
+        guild_id,
+        text_channel_id,
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .unwrap();
+
+    SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id: text_channel_id,
+        quiz: quiz.clone(),
+        cleanup: cleanup.clone(),
+        policy: CleanupPolicy::default(),
+    }
+    .start_with_reservation(
+        reservation,
+        voice_channel_id,
+        async { Ok(()) },
+        move |cancel| async move {
+            let _ = started_tx.send(());
+            stop_reason_to_worker_exit(cancel.wait_for_stop().await)
+        },
+    )
+    .await
+    .unwrap();
+
+    started_rx.await.unwrap();
+
+    // One player leaves, but 1 human still remains -> quiz keeps running.
+    let first_departure = VoiceStateChange {
+        user_id: UserId::new(2),
+        old_channel_id: Some(voice_channel_id),
+        new_channel_id: None,
+        server_muted: false,
+        suppressed: false,
+    };
+    // Uncached guild (None) or non-empty channel (Some(1)) does not falsely abort.
+    assert_eq!(
+        game_state.handle_voice_state_update(guild_id, bot_id, first_departure, None),
+        None
+    );
+    assert_eq!(
+        game_state.handle_voice_state_update(guild_id, bot_id, first_departure, Some(1)),
+        None
+    );
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Running
+    );
+
+    // Last human leaves -> quiz aborts cleanly with VoiceChannelEmpty.
+    let last_departure = VoiceStateChange {
+        user_id: UserId::new(1),
+        old_channel_id: Some(voice_channel_id),
+        new_channel_id: Some(ChannelId::new(561)),
+        server_muted: false,
+        suppressed: false,
+    };
+    assert_eq!(
+        game_state.handle_voice_state_update(guild_id, bot_id, last_departure, Some(0)),
+        Some(StopReason::VoiceChannelEmpty)
+    );
+
+    wait_until_idle(&game_state).await;
+    assert!(game_state.session_status(guild_id).is_none());
+    assert_eq!(cleanup.leave_calls(), 1);
+    assert_eq!(
+        cleanup.failures(),
+        vec![MusicQuizCommandError::VoiceChannelEmpty.to_string()]
+    );
+    assert!(matches!(
+        quiz.guess(UserId::new(1), "Toto Africa").await,
+        Err(MusicQuizError::RoundClosed)
+    ));
+}
+
+#[tokio::test]
+async fn channel_delete_and_guild_delete_interrupt_active_session() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(630);
+    let text_channel_id = ChannelId::new(730);
+    let voice_channel_id = ChannelId::new(570);
+    let cleanup = FakeCleanup::new();
+    let (started_tx, started_rx) = oneshot::channel();
+
+    let reservation = reserve_for_preparation(
+        &game_state,
+        guild_id,
+        text_channel_id,
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .unwrap();
+
+    let session_id = SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id: text_channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy: CleanupPolicy::default(),
+    }
+    .start_with_reservation(
+        reservation,
+        voice_channel_id,
+        async { Ok(()) },
+        move |cancel| async move {
+            let _ = started_tx.send(());
+            stop_reason_to_worker_exit(cancel.wait_for_stop().await)
+        },
+    )
+    .await
+    .unwrap();
+
+    started_rx.await.unwrap();
+
+    // Deleting an unrelated channel does not interrupt the quiz.
+    assert_eq!(
+        game_state.handle_channel_delete(guild_id, ChannelId::new(999)),
+        None
+    );
+    assert_eq!(
+        game_state.handle_channel_delete(guild_id, voice_channel_id),
+        Some(session_id)
+    );
+
+    wait_until_idle(&game_state).await;
+    assert!(game_state.session_status(guild_id).is_none());
+    assert_eq!(
+        cleanup.failures(),
+        vec![MusicQuizCommandError::VoiceChannelDeleted.to_string()]
+    );
+
+    // Guild unavailable triggers clean cancellation.
+    let cleanup_2 = FakeCleanup::new();
+    let (started_2_tx, started_2_rx) = oneshot::channel();
+    let reservation_2 = reserve_for_preparation(
+        &game_state,
+        guild_id,
+        text_channel_id,
+        cleanup_2.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let session_2 = SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id: text_channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup_2.clone(),
+        policy: CleanupPolicy::default(),
+    }
+    .start_with_reservation(
+        reservation_2,
+        voice_channel_id,
+        async { Ok(()) },
+        move |cancel| async move {
+            let _ = started_2_tx.send(());
+            stop_reason_to_worker_exit(cancel.wait_for_stop().await)
+        },
+    )
+    .await
+    .unwrap();
+    started_2_rx.await.unwrap();
+
+    assert_eq!(game_state.handle_guild_delete(guild_id), Some(session_2));
+    wait_until_idle(&game_state).await;
+    assert!(game_state.session_status(guild_id).is_none());
+    assert_eq!(cleanup_2.leave_calls(), 1);
+    assert!(cleanup_2.failures().is_empty());
 }
