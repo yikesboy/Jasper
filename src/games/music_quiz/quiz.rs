@@ -174,6 +174,10 @@ impl MusicQuiz {
 mod scoring_tests;
 
 #[cfg(test)]
+#[path = "participant_tests.rs"]
+mod participant_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{GuessOutcome, MusicQuiz};
     use crate::games::music_quiz::QuizTrack;
