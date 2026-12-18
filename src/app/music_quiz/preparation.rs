@@ -118,3 +118,7 @@ impl MusicQuizPreparationService {
         .map_err(|_| MusicQuizCommandError::PreparationTimedOut)?
     }
 }
+
+#[cfg(test)]
+#[path = "preparation_tests.rs"]
+mod tests;
