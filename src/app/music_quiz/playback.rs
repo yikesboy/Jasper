@@ -129,3 +129,7 @@ pub(super) async fn wait_until_ended(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "playback_tests.rs"]
+mod tests;
