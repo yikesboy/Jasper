@@ -1,4 +1,7 @@
-use super::{CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit};
+use super::{
+    CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit, reserve_for_preparation,
+    run_cancellable_preparation,
+};
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::{MusicQuizError, MusicQuizHandle, QuizTrack, quiz::MusicQuiz};
 use crate::games::state::{GameState, SessionPhase};
@@ -883,4 +886,338 @@ async fn shutdown_aborts_unresponsive_worker_after_drain_timeout_and_clears_regi
     assert!(worker_dropped.load(Ordering::SeqCst));
     assert!(game_state.session_status(guild_id).is_none());
     assert_eq!(game_state.active_task_count(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_starts_in_same_guild_reserve_exactly_one_preparation_owner() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(301);
+    let channel_id = ChannelId::new(401);
+    let prep_calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let first_entered = Arc::new(Notify::new());
+
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let game_state = Arc::clone(&game_state);
+        let prep_calls = Arc::clone(&prep_calls);
+        let gate = Arc::clone(&gate);
+        let first_entered = Arc::clone(&first_entered);
+        handles.push(tokio::spawn(async move {
+            let cleanup = FakeCleanup::new();
+            let reservation = reserve_for_preparation(
+                &game_state,
+                guild_id,
+                channel_id,
+                cleanup.as_ref(),
+                CleanupPolicy::default(),
+            )
+            .await?;
+
+            prep_calls.fetch_add(1, Ordering::SeqCst);
+            first_entered.notify_waiters();
+            gate.notified().await;
+
+            SessionSupervisor {
+                game_state,
+                guild_id,
+                channel_id,
+                quiz: quiz_with_open_round().await,
+                cleanup,
+                policy: CleanupPolicy::default(),
+            }
+            .start_with_reservation(reservation, async { Ok(()) }, |_cancel| async {
+                WorkerExit::Completed
+            })
+            .await
+        }));
+    }
+
+    first_entered.notified().await;
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Preparing
+    );
+    gate.notify_waiters();
+
+    let mut succeeded = 0;
+    let mut rejected = 0;
+    for handle in handles {
+        match handle.await.unwrap() {
+            Ok(_) => succeeded += 1,
+            Err(
+                MusicQuizCommandError::QuizAlreadyPreparing
+                | MusicQuizCommandError::GameAlreadyRunningInGuild,
+            ) => rejected += 1,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    assert_eq!(succeeded, 1);
+    assert_eq!(rejected, 19);
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+
+    wait_until_idle(&game_state).await;
+    assert!(game_state.session_status(guild_id).is_none());
+    assert_eq!(game_state.available_preparation_permits(), 4);
+}
+
+#[tokio::test]
+async fn request_during_running_game_is_rejected_before_preparation_and_cannot_launch_after_end() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(302);
+    let channel_id = ChannelId::new(402);
+    let cleanup = FakeCleanup::new();
+    let (finish_tx, finish_rx) = oneshot::channel();
+
+    let reservation = reserve_for_preparation(
+        &game_state,
+        guild_id,
+        channel_id,
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .unwrap();
+
+    SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy: CleanupPolicy::default(),
+    }
+    .start_with_reservation(reservation, async { Ok(()) }, |_cancel| async move {
+        let _ = finish_rx.await;
+        WorkerExit::Completed
+    })
+    .await
+    .unwrap();
+
+    tokio::task::yield_now().await;
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Running
+    );
+
+    // Command arriving during an active quiz is rejected before any preparation runs.
+    let err = reserve_for_preparation(
+        &game_state,
+        guild_id,
+        channel_id,
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err,
+        MusicQuizCommandError::GameAlreadyRunningInGuild
+    ));
+    assert_eq!(game_state.available_preparation_permits(), 4);
+
+    finish_tx.send(()).unwrap();
+    wait_until_idle(&game_state).await;
+    assert!(game_state.session_status(guild_id).is_none());
+}
+
+#[tokio::test]
+async fn global_preparation_limit_caps_concurrent_guilds_and_releases_permits() {
+    let game_state = Arc::new(GameState::with_max_concurrent_preparations(2));
+    let cleanup = FakeCleanup::new();
+
+    let res_1 = reserve_for_preparation(
+        &game_state,
+        GuildId::new(310),
+        ChannelId::new(410),
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .unwrap();
+    let res_2 = reserve_for_preparation(
+        &game_state,
+        GuildId::new(311),
+        ChannelId::new(411),
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(game_state.available_preparation_permits(), 0);
+
+    // Third guild hits the global preparation cap without leaving a stuck guild entry.
+    let err = reserve_for_preparation(
+        &game_state,
+        GuildId::new(312),
+        ChannelId::new(412),
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err,
+        MusicQuizCommandError::TooManyQuizzesPreparing
+    ));
+    assert!(game_state.session_status(GuildId::new(312)).is_none());
+
+    // Promoting guild 1 to Running immediately frees its preparation permit.
+    let (finish_1_tx, finish_1_rx) = oneshot::channel();
+    SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id: GuildId::new(310),
+        channel_id: ChannelId::new(410),
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy: CleanupPolicy::default(),
+    }
+    .start_with_reservation(res_1, async { Ok(()) }, |_cancel| async move {
+        let _ = finish_1_rx.await;
+        WorkerExit::Completed
+    })
+    .await
+    .unwrap();
+    assert_eq!(game_state.available_preparation_permits(), 1);
+
+    // Guild 3 can now reserve while guild 1 is still running.
+    let res_3 = reserve_for_preparation(
+        &game_state,
+        GuildId::new(312),
+        ChannelId::new(412),
+        cleanup.as_ref(),
+        CleanupPolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(game_state.available_preparation_permits(), 0);
+
+    // Dropping reservation 2 (e.g. preparation error/cancel) frees both guild 2 and its permit.
+    drop(res_2);
+    assert!(game_state.session_status(GuildId::new(311)).is_none());
+    assert_eq!(game_state.available_preparation_permits(), 1);
+
+    drop(res_3);
+    assert!(game_state.session_status(GuildId::new(312)).is_none());
+    assert_eq!(game_state.available_preparation_permits(), 2);
+
+    finish_1_tx.send(()).unwrap();
+    wait_until_idle(&game_state).await;
+}
+
+#[tokio::test]
+async fn cancelling_during_preparation_aborts_work_and_releases_reservation() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(320);
+    let channel_id = ChannelId::new(420);
+    let cleanup = FakeCleanup::new();
+    let prep_dropped = Arc::new(AtomicBool::new(false));
+    let prep_dropped_flag = Arc::clone(&prep_dropped);
+    let (entered_tx, entered_rx) = oneshot::channel();
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let prep_task = tokio::spawn({
+        let game_state = Arc::clone(&game_state);
+        async move {
+            let reservation = reserve_for_preparation(
+                &game_state,
+                guild_id,
+                channel_id,
+                cleanup.as_ref(),
+                CleanupPolicy::default(),
+            )
+            .await?;
+
+            run_cancellable_preparation(&reservation, async move {
+                let _flag = DropFlag(prep_dropped_flag);
+                let _ = entered_tx.send(());
+                std::future::pending::<Result<(), MusicQuizCommandError>>().await
+            })
+            .await
+        }
+    });
+
+    entered_rx.await.unwrap();
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Preparing
+    );
+    assert_eq!(game_state.available_preparation_permits(), 3);
+
+    game_state.cancel_session(guild_id);
+
+    let err = prep_task.await.unwrap().unwrap_err();
+    assert!(matches!(err, MusicQuizCommandError::QuizCancelled));
+    assert!(prep_dropped.load(Ordering::SeqCst));
+    assert!(game_state.session_status(guild_id).is_none());
+    assert_eq!(game_state.available_preparation_permits(), 4);
+}
+
+#[tokio::test]
+async fn cleanup_pending_is_reconciled_before_preparation_reservation() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(321);
+    let channel_id = ChannelId::new(421);
+    let cleanup = FakeCleanup::new();
+    cleanup.fail_first_n_leaves(4);
+
+    let policy = CleanupPolicy {
+        leave_timeout: Duration::from_secs(2),
+        notify_timeout: Duration::from_secs(2),
+        retry_backoff: Duration::from_millis(1),
+        max_attempts: 3,
+    };
+
+    SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await
+    .unwrap();
+    wait_until_idle(&game_state).await;
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleanupPending
+    );
+
+    // 4th leave attempt still fails -> preparation reservation is rejected before external I/O.
+    let err = reserve_for_preparation(&game_state, guild_id, channel_id, cleanup.as_ref(), policy)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, MusicQuizCommandError::VoiceCleanupPending));
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleanupPending
+    );
+    assert_eq!(game_state.available_preparation_permits(), 4);
+
+    // 5th leave attempt succeeds -> guild reconciles and transitions straight to Preparing.
+    let reservation =
+        reserve_for_preparation(&game_state, guild_id, channel_id, cleanup.as_ref(), policy)
+            .await
+            .unwrap();
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Preparing
+    );
+    assert_eq!(game_state.available_preparation_permits(), 3);
+
+    drop(reservation);
+    assert!(game_state.session_status(guild_id).is_none());
+    assert_eq!(game_state.available_preparation_permits(), 4);
 }
