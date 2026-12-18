@@ -262,3 +262,6 @@ fn failed_reply_does_not_block_cleanup_or_replacement() {
         true,
     );
 }
+
+#[path = "channel_scope_tests.rs"]
+mod channel_scope_tests;
