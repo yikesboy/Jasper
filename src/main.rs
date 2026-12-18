@@ -11,7 +11,10 @@ mod error_tests;
 use crate::app::music_quiz::SHUTDOWN_DRAIN_TIMEOUT;
 use crate::commands::MusicQuizCommandError;
 use crate::config::{Config, ConfigError};
-use crate::events::{MessageEventError, handle_message};
+use crate::events::{
+    MessageEventError, handle_channel_delete, handle_guild_delete, handle_message,
+    handle_voice_state_update,
+};
 use crate::games::state::GameState;
 use crate::services::itunes::ItunesClient;
 use crate::services::spotify::{SpotifyClient, SpotifyClientError};
@@ -23,7 +26,7 @@ use serenity::all::{FullEvent, GatewayIntents, GuildId};
 use songbird::SerenityInit;
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
@@ -119,19 +122,28 @@ async fn wait_for_shutdown_signal() {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(mut sigterm) => {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(error) = result {
+                            warn!(error = %error, "Failed to listen for Ctrl+C shutdown signal");
+                        }
+                    }
                     _ = sigterm.recv() => {}
                 }
             }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+            Err(error) => {
+                warn!(error = %error, "Failed to register SIGTERM handler; falling back to Ctrl+C");
+                if let Err(ctrl_c_error) = tokio::signal::ctrl_c().await {
+                    warn!(error = %ctrl_c_error, "Failed to listen for Ctrl+C shutdown signal");
+                }
             }
         }
     }
 
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(error = %error, "Failed to listen for Ctrl+C shutdown signal");
+        }
     }
 }
 
@@ -211,19 +223,31 @@ async fn handle_discord_event(
     event: &FullEvent,
     data: &Data,
 ) -> Result<(), Error> {
-    if let FullEvent::Message { new_message } = event {
-        handle_message(ctx, new_message, Arc::clone(&data.game_state))
-            .await
-            .map_err(|error| {
-                error!(
-                    author_id = new_message.author.id.get(),
-                    guild_id = new_message.guild_id.map(|id| id.get()),
-                    message_id = new_message.id.get(),
-                    error = %error,
-                    "Discord message event handling failed"
-                );
-                Error::from(error)
-            })?;
+    match event {
+        FullEvent::Message { new_message } => {
+            handle_message(ctx, new_message, Arc::clone(&data.game_state))
+                .await
+                .map_err(|error| {
+                    error!(
+                        author_id = new_message.author.id.get(),
+                        guild_id = new_message.guild_id.map(|id| id.get()),
+                        message_id = new_message.id.get(),
+                        error = %error,
+                        "Discord message event handling failed"
+                    );
+                    Error::from(error)
+                })?;
+        }
+        FullEvent::VoiceStateUpdate { old, new } => {
+            handle_voice_state_update(ctx, old.as_ref(), new, &data.game_state);
+        }
+        FullEvent::ChannelDelete { channel, .. } => {
+            handle_channel_delete(channel.guild_id, channel.id, &data.game_state);
+        }
+        FullEvent::GuildDelete { incomplete, .. } => {
+            handle_guild_delete(incomplete.id, &data.game_state);
+        }
+        _ => {}
     }
 
     Ok(())

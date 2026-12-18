@@ -5,16 +5,16 @@ mod runtime;
 mod supervisor;
 mod voice;
 
+pub use runtime::human_voice_channel_participants;
 pub use supervisor::SHUTDOWN_DRAIN_TIMEOUT;
 
 use crate::Context;
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::quiz::MusicQuiz;
 use preparation::MusicQuizPreparationService;
-use runtime::{
-    MusicQuizRuntime, PreparedMusicQuiz, get_user_voice_channel, get_voice_channel_participants,
-};
+use runtime::{MusicQuizRuntime, PreparedMusicQuiz, capture_voice_membership};
 use std::sync::Arc;
+use supervisor::run_cancellable_preparation;
 use tracing::{info, warn};
 use url::Url;
 
@@ -37,6 +37,10 @@ pub async fn start_from_command(
         "Received music quiz command"
     );
 
+    let spotify_playlist = Url::parse(&playlist).map_err(MusicQuizCommandError::InvalidUrl)?;
+    let initial_membership = capture_voice_membership(&ctx, guild_id, ctx.author().id)?;
+    validate_participant_count(initial_membership.participants.len())?;
+
     let runtime = MusicQuizRuntime::new(
         ctx.serenity_context().clone(),
         ctx.channel_id(),
@@ -44,11 +48,41 @@ pub async fn start_from_command(
         Arc::clone(&ctx.data().game_state),
     );
 
-    let prepared = match prepare_quiz(&ctx, playlist, Some(requested_rounds)).await {
-        Ok(prepared) => prepared,
+    // Reserve guild ownership and a global preparation permit before external Spotify/iTunes I/O.
+    let reservation = runtime.reserve_preparation().await.map_err(|error| {
+        warn!(
+            guild_id = guild_id.get(),
+            user_id = ctx.author().id.get(),
+            error = %error,
+            "Music quiz guild reservation rejected"
+        );
+        error
+    })?;
+
+    info!(
+        guild_id = guild_id.get(),
+        session_id = reservation.session_id().get(),
+        voice_channel_id = initial_membership.voice_channel_id.get(),
+        participant_count = initial_membership.participants.len(),
+        total_rounds = requested_rounds,
+        "Prepared music quiz context"
+    );
+
+    let tracks = match run_cancellable_preparation(
+        &reservation,
+        MusicQuizPreparationService::fetch_quiz_tracks(
+            ctx.data(),
+            spotify_playlist,
+            requested_rounds,
+        ),
+    )
+    .await
+    {
+        Ok(tracks) => tracks,
         Err(error) => {
             warn!(
                 guild_id = guild_id.get(),
+                session_id = reservation.session_id().get(),
                 user_id = ctx.author().id.get(),
                 error = %error,
                 "Music quiz preparation failed"
@@ -57,11 +91,34 @@ pub async fn start_from_command(
         }
     };
 
+    // Revalidate the caller's voice channel and current human roster right before joining
+    // so moves or departures during preparation cannot leave the quiz on a stale snapshot.
+    let current_membership = capture_voice_membership(&ctx, guild_id, ctx.author().id)?;
+    validate_participant_count(current_membership.participants.len())?;
+    if current_membership.voice_channel_id != initial_membership.voice_channel_id
+        || current_membership.participants.len() != initial_membership.participants.len()
+    {
+        info!(
+            guild_id = guild_id.get(),
+            session_id = reservation.session_id().get(),
+            voice_channel_id = current_membership.voice_channel_id.get(),
+            participant_count = current_membership.participants.len(),
+            "Updated music quiz voice channel or roster after preparation"
+        );
+    }
+
+    let prepared = PreparedMusicQuiz::new(
+        MusicQuiz::new(requested_rounds, current_membership.participants),
+        current_membership.voice_channel_id,
+        tracks,
+    );
+
     ctx.say("🎵 Starting Music Quiz! Joining voice channel...")
         .await
         .map_err(|error| {
             warn!(
                 guild_id = guild_id.get(),
+                session_id = reservation.session_id().get(),
                 user_id = ctx.author().id.get(),
                 error = %error,
                 "Failed to send music quiz startup response"
@@ -69,15 +126,18 @@ pub async fn start_from_command(
             MusicQuizCommandError::ErrorCreatingResponse(Box::new(error))
         })?;
 
-    runtime.start(prepared).await.map_err(|error| {
-        warn!(
-            guild_id = guild_id.get(),
-            user_id = ctx.author().id.get(),
-            error = %error,
-            "Failed to launch music quiz runtime"
-        );
-        error
-    })?;
+    runtime
+        .start(reservation, prepared)
+        .await
+        .map_err(|error| {
+            warn!(
+                guild_id = guild_id.get(),
+                user_id = ctx.author().id.get(),
+                error = %error,
+                "Failed to launch music quiz runtime"
+            );
+            error
+        })?;
 
     info!(
         guild_id = guild_id.get(),
@@ -87,37 +147,6 @@ pub async fn start_from_command(
     );
 
     Ok(())
-}
-
-async fn prepare_quiz(
-    ctx: &Context<'_>,
-    playlist: String,
-    total_rounds: Option<u32>,
-) -> Result<PreparedMusicQuiz, MusicQuizCommandError> {
-    let spotify_playlist = Url::parse(&playlist).map_err(MusicQuizCommandError::InvalidUrl)?;
-
-    let guild_id = ctx
-        .guild_id()
-        .ok_or(MusicQuizCommandError::MustBeUsedInGuild)?;
-
-    let voice_channel_id = get_user_voice_channel(ctx, guild_id, ctx.author().id)?;
-    let participants = get_voice_channel_participants(ctx, guild_id, voice_channel_id)?;
-    validate_participant_count(participants.len())?;
-
-    let total_rounds = total_rounds.unwrap_or(TOTAL_ROUNDS_DEFAULT);
-    info!(
-        guild_id = guild_id.get(),
-        voice_channel_id = voice_channel_id.get(),
-        participant_count = participants.len(),
-        total_rounds,
-        "Prepared music quiz context"
-    );
-    let quiz = MusicQuiz::new(total_rounds, participants);
-    let tracks =
-        MusicQuizPreparationService::fetch_quiz_tracks(ctx.data(), spotify_playlist, total_rounds)
-            .await?;
-
-    Ok(PreparedMusicQuiz::new(quiz, voice_channel_id, tracks))
 }
 
 fn validate_participant_count(participant_count: usize) -> Result<(), MusicQuizCommandError> {

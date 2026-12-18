@@ -1,14 +1,16 @@
 use super::notifier::MusicQuizNotifier;
 use super::playback::{PlaybackState, wait_until_ended, wait_until_ready};
-use super::supervisor::{CleanupTimeouts, SessionCleanup, SessionSupervisor, WorkerExit};
+use super::supervisor::{
+    CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit, reserve_for_preparation,
+};
 use super::voice::MusicQuizVoice;
 use crate::Context;
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::{
     MusicQuizHandle, QuizTrack, handle::RoundCompletion, quiz::MusicQuiz,
 };
-use crate::games::state::{CancellationToken, GameState};
-use serenity::all::{ChannelId, GuildId, UserId};
+use crate::games::state::{CancellationToken, GameState, PreparationReservation, StopReason};
+use serenity::all::{ChannelId, Guild, GuildId, UserId};
 use serenity::async_trait;
 use serenity::client::Context as SerenityContext;
 use std::sync::Arc;
@@ -59,7 +61,28 @@ impl MusicQuizRuntime {
         }
     }
 
-    pub async fn start(self, prepared: PreparedMusicQuiz) -> Result<(), MusicQuizCommandError> {
+    pub async fn reserve_preparation(
+        &self,
+    ) -> Result<PreparationReservation, MusicQuizCommandError> {
+        let cleanup = RuntimeCleanup {
+            voice: self.voice.clone(),
+            notifier: self.notifier.clone(),
+        };
+        reserve_for_preparation(
+            &self.game_state,
+            self.guild_id,
+            self.response_channel_id,
+            &cleanup,
+            CleanupPolicy::default(),
+        )
+        .await
+    }
+
+    pub async fn start(
+        self,
+        reservation: PreparationReservation,
+        prepared: PreparedMusicQuiz,
+    ) -> Result<(), MusicQuizCommandError> {
         let round_count = prepared.tracks.len();
         let guild_id = self.guild_id;
         let channel_id = self.response_channel_id;
@@ -79,9 +102,11 @@ impl MusicQuizRuntime {
             channel_id,
             quiz: quiz.clone(),
             cleanup,
-            timeouts: CleanupTimeouts::default(),
+            policy: CleanupPolicy::default(),
         }
-        .start(
+        .start_with_reservation(
+            reservation,
+            voice_channel_id,
             async move { voice.join(voice_channel_id).await },
             move |cancel| async move { self.run_cancellable(quiz, tracks, cancel).await },
         )
@@ -105,7 +130,7 @@ impl MusicQuizRuntime {
     ) -> WorkerExit {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => WorkerExit::Cancelled,
+            reason = cancel.wait_for_stop() => stop_reason_to_worker_exit(reason),
             result = self.run(quiz, tracks) => match result {
                 Ok(()) => WorkerExit::Completed,
                 Err(error) => WorkerExit::Failed(error),
@@ -119,8 +144,7 @@ impl MusicQuizRuntime {
         tracks: Vec<QuizTrack>,
     ) -> Result<(), MusicQuizCommandError> {
         for track in tracks {
-            let preview_url = track.preview_url().clone();
-            let mut playback = self.voice.play_preview(&preview_url).await?;
+            let mut playback = self.voice.play_preview(track.preview_url()).await?;
             let ready_at =
                 wait_until_ready(&mut playback.state, &mut playback.disconnected).await?;
             // Until readiness there is no new round; the previous round stays closed.
@@ -172,8 +196,8 @@ struct RuntimeCleanup {
 
 #[async_trait]
 impl SessionCleanup for RuntimeCleanup {
-    async fn leave_voice(&self) -> Result<(), MusicQuizCommandError> {
-        self.voice.leave().await
+    async fn cleanup_voice(&self) -> Result<(), MusicQuizCommandError> {
+        self.voice.cleanup().await
     }
 
     async fn notify_failure(
@@ -205,35 +229,67 @@ impl RoundEndReason {
     }
 }
 
-pub fn get_user_voice_channel(
-    ctx: &Context<'_>,
-    guild_id: GuildId,
-    user_id: UserId,
-) -> Result<ChannelId, MusicQuizCommandError> {
-    let guild = guild_id
-        .to_guild_cached(&ctx.serenity_context().cache)
-        .ok_or(MusicQuizCommandError::GuildNotCached)?;
-
-    let voice_state = guild
-        .voice_states
-        .get(&user_id)
-        .ok_or(MusicQuizCommandError::UserNotInVoiceChannel)?;
-
-    voice_state
-        .channel_id
-        .ok_or(MusicQuizCommandError::UserHasNoChannelId)
+pub(super) fn stop_reason_to_worker_exit(reason: StopReason) -> WorkerExit {
+    match reason {
+        StopReason::Cancelled | StopReason::GuildUnavailable => WorkerExit::Cancelled,
+        StopReason::BotDisconnected => {
+            WorkerExit::Failed(MusicQuizCommandError::PlaybackDisconnected)
+        }
+        StopReason::BotMoved => WorkerExit::Failed(MusicQuizCommandError::BotMovedFromVoiceChannel),
+        StopReason::BotServerMuted => WorkerExit::Failed(MusicQuizCommandError::BotServerMuted),
+        StopReason::VoiceChannelEmpty => {
+            WorkerExit::Failed(MusicQuizCommandError::VoiceChannelEmpty)
+        }
+        StopReason::ChannelDeleted => {
+            WorkerExit::Failed(MusicQuizCommandError::VoiceChannelDeleted)
+        }
+    }
 }
 
-pub fn get_voice_channel_participants(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceMembershipSnapshot {
+    pub voice_channel_id: ChannelId,
+    pub participants: Vec<UserId>,
+}
+
+pub fn capture_voice_membership(
     ctx: &Context<'_>,
     guild_id: GuildId,
-    channel_id: ChannelId,
-) -> Result<Vec<UserId>, MusicQuizCommandError> {
+    caller_id: UserId,
+) -> Result<VoiceMembershipSnapshot, MusicQuizCommandError> {
     let guild = guild_id
         .to_guild_cached(&ctx.serenity_context().cache)
         .ok_or(MusicQuizCommandError::GuildNotCached)?;
 
-    Ok(guild
+    resolve_voice_membership(&guild, caller_id)
+}
+
+pub fn resolve_voice_membership(
+    guild: &Guild,
+    caller_id: UserId,
+) -> Result<VoiceMembershipSnapshot, MusicQuizCommandError> {
+    let voice_state = guild
+        .voice_states
+        .get(&caller_id)
+        .ok_or(MusicQuizCommandError::UserNotInVoiceChannel)?;
+
+    let voice_channel_id = voice_state
+        .channel_id
+        .ok_or(MusicQuizCommandError::UserHasNoChannelId)?;
+
+    let participants = human_voice_channel_participants(guild, voice_channel_id);
+    if participants.is_empty() {
+        return Err(MusicQuizCommandError::TooFewUsersInChannel { actual: 0 });
+    }
+
+    Ok(VoiceMembershipSnapshot {
+        voice_channel_id,
+        participants,
+    })
+}
+
+pub fn human_voice_channel_participants(guild: &Guild, channel_id: ChannelId) -> Vec<UserId> {
+    guild
         .voice_states
         .values()
         .filter(|voice_state| voice_state.channel_id == Some(channel_id))
@@ -245,7 +301,7 @@ pub fn get_voice_channel_participants(
                 .map(|member| !member.user.bot)
                 .unwrap_or(false)
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]

@@ -1,11 +1,30 @@
 use super::error::SpotifyClientError;
 use super::models::{FullTrack, PlaylistPage, PlaylistResponse, TokenResponse};
+use crate::services::http::{MetadataHttpTimeouts, build_metadata_client};
 use reqwest::{Client, header};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use url::Url;
+
+pub const DEFAULT_MAX_PLAYLIST_PAGES: usize = 10;
+pub const DEFAULT_MAX_PLAYLIST_TRACKS: usize = 500;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpotifyScanLimits {
+    pub max_pages: usize,
+    pub max_tracks: usize,
+}
+
+impl Default for SpotifyScanLimits {
+    fn default() -> Self {
+        Self {
+            max_pages: DEFAULT_MAX_PLAYLIST_PAGES,
+            max_tracks: DEFAULT_MAX_PLAYLIST_TRACKS,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PlaylistTrack {
@@ -40,6 +59,7 @@ pub struct SpotifyClient {
     client_id: String,
     client_secret: String,
     user_authorization: bool,
+    scan_limits: SpotifyScanLimits,
     auth: Arc<Mutex<SpotifyAuthState>>,
 }
 
@@ -73,13 +93,34 @@ impl SpotifyClient {
         base_url: &str,
         token_url: &str,
     ) -> Self {
+        Self::with_config(
+            client_id,
+            client_secret,
+            refresh_token,
+            base_url,
+            token_url,
+            MetadataHttpTimeouts::default(),
+            SpotifyScanLimits::default(),
+        )
+    }
+
+    pub(crate) fn with_config(
+        client_id: &str,
+        client_secret: &str,
+        refresh_token: Option<&str>,
+        base_url: &str,
+        token_url: &str,
+        timeouts: MetadataHttpTimeouts,
+        scan_limits: SpotifyScanLimits,
+    ) -> Self {
         Self {
-            http: Client::new(),
+            http: build_metadata_client(timeouts),
             base_url: base_url.to_string(),
             token_url: token_url.to_string(),
             client_id: client_id.into(),
             client_secret: client_secret.into(),
             user_authorization: refresh_token.is_some(),
+            scan_limits,
             auth: Arc::new(Mutex::new(SpotifyAuthState {
                 bearer_token: None,
                 refresh_token: refresh_token.map(str::to_owned),
@@ -117,9 +158,27 @@ impl SpotifyClient {
                 .ok_or(SpotifyClientError::PlaylistContentsUnavailable)?
         };
         let mut tracks = Self::collect_playlist_tracks(first_page.items);
+        let max_pages = self.scan_limits.max_pages.max(1);
+        let max_tracks = self.scan_limits.max_tracks;
+        if tracks.len() > max_tracks {
+            tracks.truncate(max_tracks);
+        }
+        let mut pages_fetched = 1;
         let mut next_page_url: Option<String> = first_page.next;
 
         while let Some(next_page) = next_page_url.take() {
+            if pages_fetched >= max_pages || tracks.len() >= max_tracks {
+                debug!(
+                    playlist_id = %playlist_id,
+                    pages_fetched,
+                    track_count = tracks.len(),
+                    max_pages,
+                    max_tracks,
+                    "Reached Spotify playlist scan limit; stopping pagination"
+                );
+                break;
+            }
+
             let page = self
                 .fetch_playlist_page_response::<PlaylistPage>(
                     &next_page,
@@ -127,7 +186,11 @@ impl SpotifyClient {
                     &playlist_id,
                 )
                 .await?;
+            pages_fetched += 1;
             tracks.extend(Self::collect_playlist_tracks(page.items));
+            if tracks.len() > max_tracks {
+                tracks.truncate(max_tracks);
+            }
             next_page_url = page.next;
         }
 

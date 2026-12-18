@@ -17,6 +17,14 @@ pub enum MusicQuizCommandError {
     #[error("Bot is shutting down; cannot start a new music quiz.")]
     ServiceShuttingDown,
 
+    #[error(
+        "Previous music quiz is still cleaning up its voice connection. Please try again shortly."
+    )]
+    VoiceCleanupPending,
+
+    #[error("Timed out preparing music quiz tracks. Please try again with a smaller playlist.")]
+    PreparationTimedOut,
+
     #[error("Audio preview did not become playable within 10 seconds.")]
     PlaybackStartupTimedOut,
 
@@ -28,6 +36,18 @@ pub enum MusicQuizCommandError {
 
     #[error("Voice connection was lost during preview playback.")]
     PlaybackDisconnected,
+
+    #[error("Music quiz ended because the bot was moved out of the quiz voice channel.")]
+    BotMovedFromVoiceChannel,
+
+    #[error("Music quiz ended because the bot was server-muted.")]
+    BotServerMuted,
+
+    #[error("Music quiz ended because everyone left the voice channel.")]
+    VoiceChannelEmpty,
+
+    #[error("Music quiz ended because its voice or text channel was deleted.")]
+    VoiceChannelDeleted,
 
     #[error("Audio playback event stream was lost.")]
     PlaybackEventsLost,
@@ -73,6 +93,12 @@ pub enum MusicQuizCommandError {
 
     #[error("Game is already running on the server.")]
     GameAlreadyRunningInGuild,
+
+    #[error("A music quiz is already being prepared on this server.")]
+    QuizAlreadyPreparing,
+
+    #[error("Too many music quizzes are being prepared right now. Please try again shortly.")]
+    TooManyQuizzesPreparing,
 
     #[error("Too few users in channel. Need at least 1 human user, found {actual}.")]
     TooFewUsersInChannel { actual: usize },
