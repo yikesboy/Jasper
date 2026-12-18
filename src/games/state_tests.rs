@@ -220,7 +220,13 @@ async fn pending_http_allows_registry_writes(correct_guess: bool, http_failure: 
         .unwrap();
     server.await.unwrap();
 
-    let active = state.games.get(&guild_id).unwrap().quiz.clone();
+    let active = state
+        .games
+        .get(&guild_id)
+        .unwrap()
+        .state
+        .active_quiz()
+        .unwrap();
     assert_eq!(
         active.round_completion().await.unwrap().track_name,
         "Replacement"
@@ -273,7 +279,7 @@ async fn end_session_only_removes_matching_session_id() {
         state.session_status(guild_id).unwrap().phase,
         SessionPhase::Starting
     );
-    assert!(state.set_session_phase(guild_id, first.session_id, SessionPhase::Running));
+    assert!(state.mark_running(guild_id, first.session_id));
     assert_eq!(
         state.session_status(guild_id).unwrap().phase,
         SessionPhase::Running
@@ -288,7 +294,7 @@ async fn end_session_only_removes_matching_session_id() {
     assert_ne!(first.session_id, second.session_id);
 
     // Stale cleanup for the first session must neither mutate nor evict the second.
-    assert!(!state.set_session_phase(guild_id, first.session_id, SessionPhase::CleaningUp));
+    assert!(!state.mark_cleaning_up(guild_id, first.session_id));
     assert!(!state.end_session(guild_id, first.session_id));
     assert_eq!(
         state.session_status(guild_id).unwrap().session_id,
@@ -321,6 +327,27 @@ async fn cancellation_token_is_idempotent_and_wakes_current_and_late_waiters() {
     timeout(Duration::from_secs(1), token.cancelled())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_pending_blocks_direct_start_until_reconciled() {
+    let state = GameState::new();
+    let guild_id = GuildId::new(78);
+    let channel_id = ChannelId::new(89);
+
+    let first = state
+        .start_quiz(guild_id, channel_id, quiz("First").await)
+        .unwrap();
+    assert!(state.mark_cleanup_pending(guild_id, first.session_id));
+    assert_eq!(
+        state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleanupPending
+    );
+
+    assert!(matches!(
+        state.start_quiz(guild_id, channel_id, quiz("Conflicting").await),
+        Err(GameStateError::CleanupPending)
+    ));
 }
 
 #[path = "channel_scope_tests.rs"]

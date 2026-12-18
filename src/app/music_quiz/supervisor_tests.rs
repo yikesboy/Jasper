@@ -1,4 +1,4 @@
-use super::{CleanupTimeouts, SessionCleanup, SessionSupervisor, WorkerExit};
+use super::{CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit};
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::{MusicQuizError, MusicQuizHandle, QuizTrack, quiz::MusicQuiz};
 use crate::games::state::{GameState, SessionPhase};
@@ -15,7 +15,7 @@ use url::Url;
 #[derive(Default)]
 struct FakeCleanup {
     leave_calls: AtomicUsize,
-    leave_error: AtomicBool,
+    fail_first_n_leaves: AtomicUsize,
     hang_leave: AtomicBool,
     leave_started: Notify,
     leave_gate: Mutex<Option<Arc<Notify>>>,
@@ -36,6 +36,10 @@ impl FakeCleanup {
         gate
     }
 
+    fn fail_first_n_leaves(&self, count: usize) {
+        self.fail_first_n_leaves.store(count, Ordering::SeqCst);
+    }
+
     fn leave_calls(&self) -> usize {
         self.leave_calls.load(Ordering::SeqCst)
     }
@@ -51,8 +55,8 @@ impl FakeCleanup {
 
 #[async_trait]
 impl SessionCleanup for FakeCleanup {
-    async fn leave_voice(&self) -> Result<(), MusicQuizCommandError> {
-        self.leave_calls.fetch_add(1, Ordering::SeqCst);
+    async fn cleanup_voice(&self) -> Result<(), MusicQuizCommandError> {
+        let call_index = self.leave_calls.fetch_add(1, Ordering::SeqCst);
         self.leave_started.notify_waiters();
 
         if self.hang_leave.load(Ordering::SeqCst) {
@@ -64,7 +68,7 @@ impl SessionCleanup for FakeCleanup {
             gate.notified().await;
         }
 
-        if self.leave_error.load(Ordering::SeqCst) {
+        if call_index < self.fail_first_n_leaves.load(Ordering::SeqCst) {
             return Err(MusicQuizCommandError::SongbirdCallDoesNotExist);
         }
 
@@ -130,7 +134,7 @@ async fn worker_completion_closes_round_leaves_voice_and_frees_guild() {
         channel_id,
         quiz: quiz.clone(),
         cleanup: cleanup.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, move |_cancel| async move {
         let _ = finish_rx.await;
@@ -139,7 +143,6 @@ async fn worker_completion_closes_round_leaves_voice_and_frees_guild() {
     .await
     .unwrap();
 
-    // Yield so supervisor advances phase to Running.
     tokio::task::yield_now().await;
     let status = game_state.session_status(guild_id).unwrap();
     assert_eq!(status.session_id, session_id);
@@ -174,7 +177,7 @@ async fn worker_failure_cleans_up_notifies_and_allows_replacement_quiz() {
         channel_id,
         quiz: quiz.clone(),
         cleanup: cleanup.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, move |_cancel| async move {
         WorkerExit::Failed(MusicQuizCommandError::PlaybackFailed)
@@ -195,7 +198,6 @@ async fn worker_failure_cleans_up_notifies_and_allows_replacement_quiz() {
         Err(MusicQuizError::RoundClosed)
     ));
 
-    // A replacement session can immediately start in the same guild.
     let replacement_quiz = quiz_with_open_round().await;
     let replacement_cleanup = FakeCleanup::new();
     let replacement_id = SessionSupervisor {
@@ -204,7 +206,7 @@ async fn worker_failure_cleans_up_notifies_and_allows_replacement_quiz() {
         channel_id,
         quiz: replacement_quiz,
         cleanup: replacement_cleanup,
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
     .await
@@ -227,7 +229,7 @@ async fn worker_panic_is_supervised_cleans_up_and_notifies_failure() {
         channel_id,
         quiz: quiz.clone(),
         cleanup: cleanup.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, move |_cancel| async move {
         panic!("simulated runtime panic");
@@ -273,7 +275,7 @@ async fn cancelling_running_session_stops_worker_closes_round_and_notifies() {
         channel_id,
         quiz: quiz.clone(),
         cleanup: cleanup.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, move |cancel| async move {
         let _flag = DropFlag(dropped_flag);
@@ -313,7 +315,7 @@ async fn cancelling_session_during_voice_join_cleans_up_and_returns_cancelled() 
         channel_id,
         quiz: quiz.clone(),
         cleanup: cleanup.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(
         async move {
@@ -359,7 +361,7 @@ async fn dropping_start_future_mid_join_runs_tracked_cleanup_task() {
                 channel_id,
                 quiz,
                 cleanup,
-                timeouts: CleanupTimeouts::default(),
+                policy: CleanupPolicy::default(),
             }
             .start(
                 async move {
@@ -378,7 +380,6 @@ async fn dropping_start_future_mid_join_runs_tracked_cleanup_task() {
         SessionPhase::Starting
     );
 
-    // Abort/drop the start future at the awaited join boundary.
     start_task.abort();
     let _ = start_task.await;
 
@@ -413,7 +414,7 @@ async fn dropping_start_future_mid_error_cleanup_still_completes_cleanup() {
                 channel_id,
                 quiz,
                 cleanup,
-                timeouts: CleanupTimeouts::default(),
+                policy: CleanupPolicy::default(),
             }
             .start(
                 async { Err(MusicQuizCommandError::SongbirdNotInitialized) },
@@ -429,7 +430,6 @@ async fn dropping_start_future_mid_error_cleanup_still_completes_cleanup() {
         SessionPhase::CleaningUp
     );
 
-    // Cancel start() while its inline error cleanup is awaiting leave_voice().
     start_task.abort();
     let _ = start_task.await;
     gate.notify_waiters();
@@ -441,7 +441,7 @@ async fn dropping_start_future_mid_error_cleanup_still_completes_cleanup() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn hung_voice_leave_times_out_and_still_frees_guild() {
+async fn hung_voice_cleanup_times_out_retries_and_reserves_guild_until_reconciled() {
     let game_state = Arc::new(GameState::new());
     let guild_id = GuildId::new(17);
     let channel_id = ChannelId::new(27);
@@ -449,16 +449,20 @@ async fn hung_voice_leave_times_out_and_still_frees_guild() {
     let cleanup = FakeCleanup::new();
     cleanup.hang_leave.store(true, Ordering::SeqCst);
 
+    let policy = CleanupPolicy {
+        leave_timeout: Duration::from_secs(2),
+        notify_timeout: Duration::from_secs(2),
+        retry_backoff: Duration::from_millis(250),
+        max_attempts: 3,
+    };
+
     SessionSupervisor {
         game_state: Arc::clone(&game_state),
         guild_id,
         channel_id,
         quiz: quiz.clone(),
         cleanup: cleanup.clone(),
-        timeouts: CleanupTimeouts {
-            leave: Duration::from_secs(5),
-            notify: Duration::from_secs(5),
-        },
+        policy,
     }
     .start(async { Ok(()) }, |_cancel| async {
         WorkerExit::Failed(MusicQuizCommandError::PlaybackDisconnected)
@@ -466,16 +470,214 @@ async fn hung_voice_leave_times_out_and_still_frees_guild() {
     .await
     .unwrap();
 
-    // Advance virtual time past the bounded leave timeout.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Advance virtual time past all 3 bounded attempts + backoffs.
+    tokio::time::sleep(Duration::from_secs(10)).await;
     wait_until_idle(&game_state).await;
 
-    assert!(game_state.session_status(guild_id).is_none());
-    assert_eq!(cleanup.leave_calls(), 1);
+    assert_eq!(cleanup.leave_calls(), 3);
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleanupPending
+    );
     assert_eq!(
         cleanup.failures(),
         vec![MusicQuizCommandError::PlaybackDisconnected.to_string()]
     );
+
+    // While voice cleanup is still hung, a new start reconciles, times out, and refuses conflicting ownership.
+    let blocked_start = SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await;
+    assert!(matches!(
+        blocked_start.unwrap_err(),
+        MusicQuizCommandError::VoiceCleanupPending
+    ));
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleanupPending
+    );
+
+    // Once voice cleanup recovers, the next start reconciles and launches cleanly.
+    cleanup.hang_leave.store(false, Ordering::SeqCst);
+    let recovered_id = SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await
+    .unwrap();
+    wait_until_idle(&game_state).await;
+    assert!(recovered_id.get() > 1);
+    assert!(game_state.session_status(guild_id).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_voice_cleanup_failure_retries_while_blocking_starts_then_frees_guild() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(117);
+    let channel_id = ChannelId::new(217);
+    let cleanup = FakeCleanup::new();
+    cleanup.fail_first_n_leaves(2);
+    let first_attempt = cleanup.leave_started.notified();
+
+    let policy = CleanupPolicy {
+        leave_timeout: Duration::from_secs(2),
+        notify_timeout: Duration::from_secs(2),
+        retry_backoff: Duration::from_millis(500),
+        max_attempts: 3,
+    };
+
+    SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await
+    .unwrap();
+
+    first_attempt.await;
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleaningUp
+    );
+
+    // A start attempt during retry backoff must be rejected without colliding.
+    let overlapping = SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: FakeCleanup::new(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await;
+    assert!(matches!(
+        overlapping.unwrap_err(),
+        MusicQuizCommandError::VoiceCleanupPending
+    ));
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_until_idle(&game_state).await;
+
+    assert_eq!(cleanup.leave_calls(), 3);
+    assert!(game_state.session_status(guild_id).is_none());
+}
+
+#[tokio::test]
+async fn concurrent_start_during_reconciliation_is_rejected_and_cancelled_reconciliation_reverts() {
+    let game_state = Arc::new(GameState::new());
+    let guild_id = GuildId::new(118);
+    let channel_id = ChannelId::new(218);
+    let cleanup = FakeCleanup::new();
+    cleanup.fail_first_n_leaves(3);
+
+    let policy = CleanupPolicy {
+        leave_timeout: Duration::from_secs(2),
+        notify_timeout: Duration::from_secs(2),
+        retry_backoff: Duration::from_millis(1),
+        max_attempts: 3,
+    };
+
+    SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: cleanup.clone(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await
+    .unwrap();
+    wait_until_idle(&game_state).await;
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleanupPending
+    );
+
+    // Block reconciliation mid-flight and verify a second start sees VoiceCleanupPending.
+    let reconcile_cleanup = FakeCleanup::new();
+    let gate = reconcile_cleanup.block_leave();
+    let reconcile_started = reconcile_cleanup.leave_started.notified();
+
+    let reconcile_task = tokio::spawn({
+        let game_state = Arc::clone(&game_state);
+        let quiz = quiz_with_open_round().await;
+        let cleanup = reconcile_cleanup.clone();
+        async move {
+            let _ = SessionSupervisor {
+                game_state,
+                guild_id,
+                channel_id,
+                quiz,
+                cleanup,
+                policy,
+            }
+            .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+            .await;
+        }
+    });
+
+    reconcile_started.await;
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::Reconciling
+    );
+
+    let concurrent = SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: FakeCleanup::new(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await;
+    assert!(matches!(
+        concurrent.unwrap_err(),
+        MusicQuizCommandError::VoiceCleanupPending
+    ));
+
+    // Abort/drop the reconciling start() -> guild must revert cleanly to CleanupPending.
+    reconcile_task.abort();
+    let _ = reconcile_task.await;
+    gate.notify_waiters();
+    assert_eq!(
+        game_state.session_status(guild_id).unwrap().phase,
+        SessionPhase::CleanupPending
+    );
+
+    // Now a fresh start can reconcile and succeed.
+    SessionSupervisor {
+        game_state: Arc::clone(&game_state),
+        guild_id,
+        channel_id,
+        quiz: quiz_with_open_round().await,
+        cleanup: FakeCleanup::new(),
+        policy,
+    }
+    .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
+    .await
+    .unwrap();
+    wait_until_idle(&game_state).await;
+    assert!(game_state.session_status(guild_id).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -494,9 +696,11 @@ async fn hung_notification_is_bounded_and_guild_is_freed_before_notification_com
         channel_id,
         quiz,
         cleanup: cleanup.clone(),
-        timeouts: CleanupTimeouts {
-            leave: Duration::from_secs(5),
-            notify: Duration::from_secs(5),
+        policy: CleanupPolicy {
+            leave_timeout: Duration::from_secs(5),
+            notify_timeout: Duration::from_secs(5),
+            retry_backoff: Duration::from_millis(500),
+            max_attempts: 3,
         },
     }
     .start(async { Ok(()) }, |_cancel| async {
@@ -506,7 +710,6 @@ async fn hung_notification_is_bounded_and_guild_is_freed_before_notification_com
     .unwrap();
 
     notify_started.await;
-    // Guild ownership is already released while notification HTTP is hung.
     assert!(game_state.session_status(guild_id).is_none());
 
     tokio::time::sleep(Duration::from_secs(6)).await;
@@ -529,7 +732,7 @@ async fn stale_session_cleanup_cannot_remove_a_replacement_session() {
         channel_id,
         quiz: quiz_with_open_round().await,
         cleanup: cleanup_one.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
     .await
@@ -537,7 +740,6 @@ async fn stale_session_cleanup_cannot_remove_a_replacement_session() {
 
     leave_one_started.await;
 
-    // Simulate the guild slot being replaced before session_one's cleanup finishes.
     game_state.end_game(guild_id);
     let (finish_two_tx, finish_two_rx) = oneshot::channel();
     let cleanup_two = FakeCleanup::new();
@@ -547,7 +749,7 @@ async fn stale_session_cleanup_cannot_remove_a_replacement_session() {
         channel_id,
         quiz: quiz_with_open_round().await,
         cleanup: cleanup_two,
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, |_cancel| async move {
         let _ = finish_two_rx.await;
@@ -557,7 +759,6 @@ async fn stale_session_cleanup_cannot_remove_a_replacement_session() {
     .unwrap();
     assert_ne!(session_one, session_two);
 
-    // Let session_one complete its cleanup; it must NOT remove session_two.
     gate_one.notify_waiters();
     tokio::time::timeout(Duration::from_secs(5), async {
         while game_state.active_task_count() > 1 {
@@ -589,7 +790,7 @@ async fn shutdown_cancels_all_sessions_drains_cleanup_and_rejects_new_starts() {
         channel_id: ChannelId::new(200),
         quiz: quiz_with_open_round().await,
         cleanup: cleanup_a.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, |cancel| async move {
         let _ = started_a_tx.send(());
@@ -605,7 +806,7 @@ async fn shutdown_cancels_all_sessions_drains_cleanup_and_rejects_new_starts() {
         channel_id: ChannelId::new(201),
         quiz: quiz_with_open_round().await,
         cleanup: cleanup_b.clone(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, |cancel| async move {
         let _ = started_b_tx.send(());
@@ -632,7 +833,7 @@ async fn shutdown_cancels_all_sessions_drains_cleanup_and_rejects_new_starts() {
         channel_id: ChannelId::new(202),
         quiz: quiz_with_open_round().await,
         cleanup: FakeCleanup::new(),
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, |_cancel| async { WorkerExit::Completed })
     .await;
@@ -665,12 +866,11 @@ async fn shutdown_aborts_unresponsive_worker_after_drain_timeout_and_clears_regi
         channel_id: ChannelId::new(203),
         quiz: quiz_with_open_round().await,
         cleanup,
-        timeouts: CleanupTimeouts::default(),
+        policy: CleanupPolicy::default(),
     }
     .start(async { Ok(()) }, |_cancel| async move {
         let _flag = DropFlag(worker_dropped_flag);
         let _ = started_tx.send(());
-        // Deliberately ignore cancellation to exercise forced shutdown abort.
         std::future::pending::<WorkerExit>().await
     })
     .await
@@ -679,7 +879,6 @@ async fn shutdown_aborts_unresponsive_worker_after_drain_timeout_and_clears_regi
     started_rx.await.unwrap();
     game_state.shutdown(Duration::from_secs(2)).await;
 
-    // Give the aborted worker task a poll to run its destructor.
     tokio::task::yield_now().await;
     assert!(worker_dropped.load(Ordering::SeqCst));
     assert!(game_state.session_status(guild_id).is_none());
