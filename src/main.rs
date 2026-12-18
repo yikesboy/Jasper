@@ -5,6 +5,9 @@ mod events;
 mod games;
 mod services;
 
+#[cfg(test)]
+mod error_tests;
+
 use crate::commands::MusicQuizCommandError;
 use crate::config::{Config, ConfigError};
 use crate::events::{MessageEventError, handle_message};
@@ -35,7 +38,7 @@ pub enum AppError {
     Config(#[from] ConfigError),
 
     #[error(transparent)]
-    Serenity(#[from] serenity::Error),
+    Serenity(#[from] Box<serenity::Error>),
 
     #[error(transparent)]
     Spotify(#[from] SpotifyClientError),
@@ -49,6 +52,12 @@ pub enum AppError {
 
 type Error = AppError;
 type Context<'a> = poise::Context<'a, Data, Error>;
+
+impl From<serenity::Error> for AppError {
+    fn from(error: serenity::Error) -> Self {
+        Self::Serenity(Box::new(error))
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {

@@ -31,6 +31,7 @@ pub struct MusicQuizRuntime {
     voice: MusicQuizVoice,
     game_state: Arc<GameState>,
     guild_id: GuildId,
+    response_channel_id: ChannelId,
 }
 
 impl MusicQuizRuntime {
@@ -44,6 +45,7 @@ impl MusicQuizRuntime {
             notifier: MusicQuizNotifier::new(serenity_ctx.clone(), response_channel_id),
             voice: MusicQuizVoice::new(serenity_ctx, guild_id),
             guild_id,
+            response_channel_id,
             game_state,
         }
     }
@@ -53,7 +55,7 @@ impl MusicQuizRuntime {
         let quiz = MusicQuizHandle::new(prepared.quiz);
 
         self.game_state
-            .start_quiz(self.guild_id, quiz.clone())
+            .start_quiz(self.guild_id, self.response_channel_id, quiz.clone())
             .map_err(|error| match error {
                 GameStateError::GameAlreadyActiveInServer => {
                     MusicQuizCommandError::GameAlreadyRunningInGuild

@@ -110,7 +110,9 @@ async fn pending_http_allows_registry_writes(correct_guess: bool, http_failure: 
     });
     let guild_id = GuildId::new(1);
     let original = quiz("Africa").await;
-    state.start_quiz(guild_id, original.clone()).unwrap();
+    state
+        .start_quiz(guild_id, ChannelId::new(2), original.clone())
+        .unwrap();
     let collision = colliding_guild(&state, guild_id);
     let message = message(
         guild_id,
@@ -200,16 +202,18 @@ async fn pending_http_allows_registry_writes(correct_guess: bool, http_failure: 
     // Each operation needs the shard's write lock. A map read guard retained by
     // the message task would deadlock this runtime before HTTP can be released.
     state
-        .start_quiz(collision, quiz("Other guild").await)
+        .start_quiz(collision, ChannelId::new(2), quiz("Other guild").await)
         .unwrap();
     state.end_game(collision);
     assert!(matches!(
-        state.start_quiz(guild_id, quiz("Duplicate").await),
+        state.start_quiz(guild_id, ChannelId::new(2), quiz("Duplicate").await),
         Err(GameStateError::GameAlreadyActiveInServer)
     ));
     state.end_game(guild_id);
     let replacement = quiz("Replacement").await;
-    state.start_quiz(guild_id, replacement).unwrap();
+    state
+        .start_quiz(guild_id, ChannelId::new(2), replacement)
+        .unwrap();
 
     release.send(()).unwrap();
     timeout(Duration::from_secs(5), handler)
@@ -219,7 +223,7 @@ async fn pending_http_allows_registry_writes(correct_guess: bool, http_failure: 
         .unwrap();
     server.await.unwrap();
 
-    let active = state.games.get(&guild_id).unwrap().value().clone();
+    let active = state.games.get(&guild_id).unwrap().quiz.clone();
     assert_eq!(
         active.round_completion().await.unwrap().track_name,
         "Replacement"
@@ -258,3 +262,6 @@ fn failed_reply_does_not_block_cleanup_or_replacement() {
         true,
     );
 }
+
+#[path = "channel_scope_tests.rs"]
+mod channel_scope_tests;

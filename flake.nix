@@ -20,6 +20,9 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
+            cargo
+            rustc
+            clippy
             cmake
             libopus
             pkg-config

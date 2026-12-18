@@ -36,7 +36,7 @@ impl MusicQuizNotifier {
                 ),
             )
             .await
-            .map_err(MusicQuizCommandError::SendingMessageFailed)?;
+            .map_err(|error| MusicQuizCommandError::SendingMessageFailed(Box::new(error)))?;
 
         Ok(())
     }
@@ -69,7 +69,7 @@ impl MusicQuizNotifier {
                 ),
             )
             .await
-            .map_err(MusicQuizCommandError::SendingMessageFailed)?;
+            .map_err(|error| MusicQuizCommandError::SendingMessageFailed(Box::new(error)))?;
 
         Ok(())
     }
@@ -102,7 +102,7 @@ impl MusicQuizNotifier {
                 ),
             )
             .await
-            .map_err(MusicQuizCommandError::SendingMessageFailed)?;
+            .map_err(|error| MusicQuizCommandError::SendingMessageFailed(Box::new(error)))?;
 
         Ok(())
     }
@@ -122,7 +122,7 @@ impl MusicQuizNotifier {
                 ),
             )
             .await
-            .map_err(MusicQuizCommandError::SendingMessageFailed)?;
+            .map_err(|error| MusicQuizCommandError::SendingMessageFailed(Box::new(error)))?;
 
         Ok(())
     }

@@ -190,10 +190,10 @@ impl SpotifyClient {
     async fn get_bearer_token(&self) -> Result<String, SpotifyClientError> {
         // Serialize refreshes so a rotated refresh token is used by every clone.
         let mut auth = self.auth.lock().await;
-        if let Some((token, expires_at)) = &auth.bearer_token {
-            if *expires_at > Instant::now() {
-                return Ok(token.clone());
-            }
+        if let Some((token, expires_at)) = &auth.bearer_token
+            && *expires_at > Instant::now()
+        {
+            return Ok(token.clone());
         }
 
         debug!("Refreshing Spotify bearer token");
@@ -239,13 +239,13 @@ impl SpotifyClient {
                 token_response.expires_in.saturating_sub(30),
             ))
             .ok_or(SpotifyClientError::InvalidTokenLifetime)?;
-        if self.user_authorization {
-            if let Some(refresh_token) = token_response.refresh_token {
-                if refresh_token.is_empty() {
-                    return Err(SpotifyClientError::InvalidTokenLifetime);
-                }
-                auth.refresh_token = Some(refresh_token);
+        if self.user_authorization
+            && let Some(refresh_token) = token_response.refresh_token
+        {
+            if refresh_token.is_empty() {
+                return Err(SpotifyClientError::InvalidTokenLifetime);
             }
+            auth.refresh_token = Some(refresh_token);
         }
         auth.bearer_token = Some((token_response.access_token.clone(), expires_at));
 

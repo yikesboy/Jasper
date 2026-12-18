@@ -21,7 +21,7 @@ pub enum MusicQuizCommandError {
     SongbirdCallDoesNotExist,
 
     #[error("Sending message failed: {0}")]
-    SendingMessageFailed(#[source] SerenityError),
+    SendingMessageFailed(#[source] Box<SerenityError>),
 
     #[error(transparent)]
     MusicQuiz(#[from] MusicQuizError),
@@ -39,7 +39,7 @@ pub enum MusicQuizCommandError {
     InvalidUrl(#[source] ParseError),
 
     #[error("Error creating response: {0}")]
-    ErrorCreatingResponse(#[source] SerenityError),
+    ErrorCreatingResponse(#[source] Box<SerenityError>),
 
     #[error("Command must be used in a guild")]
     MustBeUsedInGuild,
