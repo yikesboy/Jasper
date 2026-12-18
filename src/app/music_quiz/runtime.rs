@@ -1,13 +1,15 @@
 use super::notifier::MusicQuizNotifier;
 use super::playback::{PlaybackState, wait_until_ended, wait_until_ready};
-use super::supervisor::{CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit};
+use super::supervisor::{
+    CleanupPolicy, SessionCleanup, SessionSupervisor, WorkerExit, reserve_for_preparation,
+};
 use super::voice::MusicQuizVoice;
 use crate::Context;
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::{
     MusicQuizHandle, QuizTrack, handle::RoundCompletion, quiz::MusicQuiz,
 };
-use crate::games::state::{CancellationToken, GameState};
+use crate::games::state::{CancellationToken, GameState, PreparationReservation};
 use serenity::all::{ChannelId, GuildId, UserId};
 use serenity::async_trait;
 use serenity::client::Context as SerenityContext;
@@ -59,7 +61,28 @@ impl MusicQuizRuntime {
         }
     }
 
-    pub async fn start(self, prepared: PreparedMusicQuiz) -> Result<(), MusicQuizCommandError> {
+    pub async fn reserve_preparation(
+        &self,
+    ) -> Result<PreparationReservation, MusicQuizCommandError> {
+        let cleanup = RuntimeCleanup {
+            voice: self.voice.clone(),
+            notifier: self.notifier.clone(),
+        };
+        reserve_for_preparation(
+            &self.game_state,
+            self.guild_id,
+            self.response_channel_id,
+            &cleanup,
+            CleanupPolicy::default(),
+        )
+        .await
+    }
+
+    pub async fn start(
+        self,
+        reservation: PreparationReservation,
+        prepared: PreparedMusicQuiz,
+    ) -> Result<(), MusicQuizCommandError> {
         let round_count = prepared.tracks.len();
         let guild_id = self.guild_id;
         let channel_id = self.response_channel_id;
@@ -81,7 +104,8 @@ impl MusicQuizRuntime {
             cleanup,
             policy: CleanupPolicy::default(),
         }
-        .start(
+        .start_with_reservation(
+            reservation,
             async move { voice.join(voice_channel_id).await },
             move |cancel| async move { self.run_cancellable(quiz, tracks, cancel).await },
         )

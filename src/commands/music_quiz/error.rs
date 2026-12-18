@@ -82,6 +82,12 @@ pub enum MusicQuizCommandError {
     #[error("Game is already running on the server.")]
     GameAlreadyRunningInGuild,
 
+    #[error("A music quiz is already being prepared on this server.")]
+    QuizAlreadyPreparing,
+
+    #[error("Too many music quizzes are being prepared right now. Please try again shortly.")]
+    TooManyQuizzesPreparing,
+
     #[error("Too few users in channel. Need at least 1 human user, found {actual}.")]
     TooFewUsersInChannel { actual: usize },
 

@@ -10,15 +10,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::warn;
+
+pub const DEFAULT_MAX_CONCURRENT_PREPARATIONS: usize = 4;
 
 #[derive(Error, Debug)]
 pub enum GameStateError {
     #[error("Game is already active in this server.")]
     GameAlreadyActiveInServer,
+
+    #[error("A game is already being prepared in this server.")]
+    PreparationAlreadyInProgress,
+
+    #[error("Too many games are being prepared across servers right now.")]
+    TooManyConcurrentPreparations,
 
     #[error("Previous game is still cleaning up its voice connection.")]
     CleanupPending,
@@ -74,6 +82,7 @@ impl Default for CancellationToken {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {
+    Preparing,
     Starting,
     Running,
     CleaningUp,
@@ -95,10 +104,50 @@ pub struct SessionHandle {
     pub cancel: CancellationToken,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub enum StartClaim {
     Started(SessionHandle),
     NeedsReconciliation(SessionId),
+}
+
+pub enum PreparationClaim {
+    Reserved(PreparationReservation),
+    NeedsReconciliation(SessionId),
+}
+
+/// Scope-bound reservation for a guild in `SessionPhase::Preparing`, paired
+/// with a global preparation concurrency permit. Dropping it before promotion
+/// automatically frees both the guild entry and the global permit.
+pub struct PreparationReservation {
+    game_state: Arc<GameState>,
+    guild_id: GuildId,
+    session_id: SessionId,
+    cancel: CancellationToken,
+    _permit: OwnedSemaphorePermit,
+    armed: bool,
+}
+
+impl PreparationReservation {
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreparationReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.game_state.end_session(self.guild_id, self.session_id);
+        }
+    }
 }
 
 pub struct GameState {
@@ -106,9 +155,11 @@ pub struct GameState {
     shutting_down: AtomicBool,
     games: DashMap<GuildId, GuildMusicQuiz>,
     tasks: Arc<Mutex<HashMap<SessionId, JoinHandle<()>>>>,
+    preparation_permits: Arc<Semaphore>,
 }
 
 enum GuildSessionState {
+    Preparing,
     Starting(MusicQuizHandle),
     Running(MusicQuizHandle),
     CleaningUp,
@@ -119,6 +170,7 @@ enum GuildSessionState {
 impl GuildSessionState {
     fn phase(&self) -> SessionPhase {
         match self {
+            Self::Preparing => SessionPhase::Preparing,
             Self::Starting(_) => SessionPhase::Starting,
             Self::Running(_) => SessionPhase::Running,
             Self::CleaningUp => SessionPhase::CleaningUp,
@@ -130,7 +182,7 @@ impl GuildSessionState {
     fn active_quiz(&self) -> Option<MusicQuizHandle> {
         match self {
             Self::Starting(quiz) | Self::Running(quiz) => Some(quiz.clone()),
-            Self::CleaningUp | Self::CleanupPending | Self::Reconciling => None,
+            Self::Preparing | Self::CleaningUp | Self::CleanupPending | Self::Reconciling => None,
         }
     }
 }
@@ -158,6 +210,7 @@ impl Drop for TaskUntrackGuard {
 
 fn occupied_phase_error(phase: SessionPhase) -> GameStateError {
     match phase {
+        SessionPhase::Preparing => GameStateError::PreparationAlreadyInProgress,
         SessionPhase::CleaningUp | SessionPhase::CleanupPending | SessionPhase::Reconciling => {
             GameStateError::CleanupPending
         }
@@ -167,11 +220,16 @@ fn occupied_phase_error(phase: SessionPhase) -> GameStateError {
 
 impl GameState {
     pub fn new() -> Self {
+        Self::with_max_concurrent_preparations(DEFAULT_MAX_CONCURRENT_PREPARATIONS)
+    }
+
+    pub fn with_max_concurrent_preparations(max_concurrent_preparations: usize) -> Self {
         Self {
             next_session_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             games: DashMap::new(),
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            preparation_permits: Arc::new(Semaphore::new(max_concurrent_preparations.max(1))),
         }
     }
 
@@ -182,25 +240,188 @@ impl GameState {
             shutting_down: AtomicBool::new(false),
             games: DashMap::with_shard_amount(shards),
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            preparation_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_PREPARATIONS)),
         }
     }
 
-    fn new_starting_entry(
+    fn new_entry(
         &self,
         channel_id: ChannelId,
-        quiz: MusicQuizHandle,
+        state: GuildSessionState,
     ) -> (GuildMusicQuiz, SessionHandle) {
         let session_id = SessionId(self.next_session_id.fetch_add(1, Ordering::Relaxed));
         let cancel = CancellationToken::new();
         let entry = GuildMusicQuiz {
             session_id,
             channel_id,
-            state: GuildSessionState::Starting(quiz),
+            state,
             cancel: cancel.clone(),
         };
         (entry, SessionHandle { session_id, cancel })
     }
 
+    #[cfg(test)]
+    fn new_starting_entry(
+        &self,
+        channel_id: ChannelId,
+        quiz: MusicQuizHandle,
+    ) -> (GuildMusicQuiz, SessionHandle) {
+        self.new_entry(channel_id, GuildSessionState::Starting(quiz))
+    }
+
+    fn build_preparation_reservation(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        permit: OwnedSemaphorePermit,
+    ) -> (GuildMusicQuiz, PreparationReservation) {
+        let (guild_entry, handle) = self.new_entry(channel_id, GuildSessionState::Preparing);
+        let reservation = PreparationReservation {
+            game_state: Arc::clone(self),
+            guild_id,
+            session_id: handle.session_id,
+            cancel: handle.cancel,
+            _permit: permit,
+            armed: true,
+        };
+        (guild_entry, reservation)
+    }
+
+    pub fn claim_for_preparation(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<PreparationClaim, GameStateError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(GameStateError::ShuttingDown);
+        }
+
+        let reservation = match self.games.entry(guild_id) {
+            Entry::Occupied(mut entry) => match entry.get().state.phase() {
+                SessionPhase::CleanupPending => {
+                    entry.get_mut().state = GuildSessionState::Reconciling;
+                    return Ok(PreparationClaim::NeedsReconciliation(
+                        entry.get().session_id,
+                    ));
+                }
+                phase => return Err(occupied_phase_error(phase)),
+            },
+            Entry::Vacant(entry) => {
+                let permit = Arc::clone(&self.preparation_permits)
+                    .try_acquire_owned()
+                    .map_err(|_| GameStateError::TooManyConcurrentPreparations)?;
+                let (guild_entry, reservation) =
+                    self.build_preparation_reservation(guild_id, channel_id, permit);
+                entry.insert(guild_entry);
+                reservation
+            }
+        };
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            drop(reservation);
+            return Err(GameStateError::ShuttingDown);
+        }
+
+        Ok(PreparationClaim::Reserved(reservation))
+    }
+
+    pub fn complete_reconciliation_and_reserve(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        stale_session_id: SessionId,
+        channel_id: ChannelId,
+    ) -> Result<PreparationReservation, GameStateError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            self.end_session(guild_id, stale_session_id);
+            return Err(GameStateError::ShuttingDown);
+        }
+
+        let reservation = match self.games.entry(guild_id) {
+            Entry::Occupied(mut entry)
+                if entry.get().session_id == stale_session_id
+                    && entry.get().state.phase() == SessionPhase::Reconciling =>
+            {
+                let Ok(permit) = Arc::clone(&self.preparation_permits).try_acquire_owned() else {
+                    // Reconciliation succeeded: clear the stale guild entry before returning the limit error.
+                    entry.remove();
+                    return Err(GameStateError::TooManyConcurrentPreparations);
+                };
+                let (guild_entry, reservation) =
+                    self.build_preparation_reservation(guild_id, channel_id, permit);
+                entry.insert(guild_entry);
+                reservation
+            }
+            Entry::Occupied(entry) => return Err(occupied_phase_error(entry.get().state.phase())),
+            Entry::Vacant(entry) => {
+                let permit = Arc::clone(&self.preparation_permits)
+                    .try_acquire_owned()
+                    .map_err(|_| GameStateError::TooManyConcurrentPreparations)?;
+                let (guild_entry, reservation) =
+                    self.build_preparation_reservation(guild_id, channel_id, permit);
+                entry.insert(guild_entry);
+                reservation
+            }
+        };
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            drop(reservation);
+            return Err(GameStateError::ShuttingDown);
+        }
+
+        Ok(reservation)
+    }
+
+    pub fn promote_reservation_to_starting(
+        &self,
+        mut reservation: PreparationReservation,
+        channel_id: ChannelId,
+        quiz: MusicQuizHandle,
+    ) -> Result<SessionHandle, GameStateError> {
+        let guild_id = reservation.guild_id;
+        let session_id = reservation.session_id;
+        let cancel = reservation.cancel.clone();
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            drop(reservation);
+            return Err(GameStateError::ShuttingDown);
+        }
+
+        match self.games.entry(guild_id) {
+            Entry::Occupied(mut entry)
+                if entry.get().session_id == session_id
+                    && entry.get().channel_id == channel_id
+                    && entry.get().state.phase() == SessionPhase::Preparing =>
+            {
+                entry.get_mut().state = GuildSessionState::Starting(quiz);
+                // Ownership transfers to the session lifecycle; disarm reservation so
+                // dropping it releases the global preparation permit without removing the guild.
+                reservation.disarm();
+                drop(reservation);
+            }
+            Entry::Occupied(entry) => {
+                reservation.disarm();
+                return Err(occupied_phase_error(entry.get().state.phase()));
+            }
+            Entry::Vacant(_) => {
+                reservation.disarm();
+                return Err(GameStateError::ShuttingDown);
+            }
+        }
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            self.end_session(guild_id, session_id);
+            return Err(GameStateError::ShuttingDown);
+        }
+
+        Ok(SessionHandle { session_id, cancel })
+    }
+
+    #[cfg(test)]
+    pub fn available_preparation_permits(&self) -> usize {
+        self.preparation_permits.available_permits()
+    }
+
+    #[cfg(test)]
     pub fn start_quiz(
         &self,
         guild_id: GuildId,
@@ -229,6 +450,7 @@ impl GameState {
         Ok(handle)
     }
 
+    #[cfg(test)]
     pub fn claim_for_start(
         &self,
         guild_id: GuildId,
@@ -262,6 +484,7 @@ impl GameState {
         Ok(StartClaim::Started(handle))
     }
 
+    #[cfg(test)]
     pub fn complete_reconciliation_and_start(
         &self,
         guild_id: GuildId,
@@ -395,6 +618,7 @@ impl GameState {
             .is_some()
     }
 
+    #[cfg(test)]
     pub fn end_game(&self, guild_id: GuildId) {
         if let Some((_, entry)) = self.games.remove(&guild_id) {
             entry.cancel.cancel();

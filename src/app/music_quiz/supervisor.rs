@@ -1,6 +1,11 @@
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::MusicQuizHandle;
-use crate::games::state::{CancellationToken, GameState, GameStateError, SessionId, StartClaim};
+#[cfg(test)]
+use crate::games::state::StartClaim;
+use crate::games::state::{
+    CancellationToken, GameState, GameStateError, PreparationClaim, PreparationReservation,
+    SessionHandle, SessionId,
+};
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
 use std::any::Any;
@@ -200,6 +205,49 @@ impl Drop for JoinCleanupGuard {
     }
 }
 
+pub(super) async fn run_cancellable_preparation<F, T>(
+    reservation: &PreparationReservation,
+    prepare: F,
+) -> Result<T, MusicQuizCommandError>
+where
+    F: Future<Output = Result<T, MusicQuizCommandError>>,
+{
+    tokio::select! {
+        biased;
+        () = reservation.cancel_token().cancelled() => Err(MusicQuizCommandError::QuizCancelled),
+        result = prepare => result,
+    }
+}
+
+pub(super) async fn reserve_for_preparation(
+    game_state: &Arc<GameState>,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    cleanup: &dyn SessionCleanup,
+    policy: CleanupPolicy,
+) -> Result<PreparationReservation, MusicQuizCommandError> {
+    match game_state
+        .claim_for_preparation(guild_id, channel_id)
+        .map_err(map_game_state_error)?
+    {
+        PreparationClaim::Reserved(reservation) => Ok(reservation),
+        PreparationClaim::NeedsReconciliation(stale_session_id) => {
+            let mut reconcile_guard =
+                ReconcileGuard::new(Arc::clone(game_state), guild_id, stale_session_id);
+            if !reconcile_voice_cleanup(guild_id, stale_session_id, cleanup, policy.leave_timeout)
+                .await
+            {
+                return Err(MusicQuizCommandError::VoiceCleanupPending);
+            }
+            let reservation = game_state
+                .complete_reconciliation_and_reserve(guild_id, stale_session_id, channel_id)
+                .map_err(map_game_state_error)?;
+            reconcile_guard.disarm();
+            Ok(reservation)
+        }
+    }
+}
+
 pub(super) struct SessionSupervisor {
     pub game_state: Arc<GameState>,
     pub guild_id: GuildId,
@@ -210,8 +258,78 @@ pub(super) struct SessionSupervisor {
 }
 
 impl SessionSupervisor {
+    pub(super) async fn start_with_reservation<JoinFut, WorkerFn, WorkerFut>(
+        self,
+        reservation: PreparationReservation,
+        join_voice: JoinFut,
+        make_worker: WorkerFn,
+    ) -> Result<SessionId, MusicQuizCommandError>
+    where
+        JoinFut: Future<Output = Result<(), MusicQuizCommandError>>,
+        WorkerFn: FnOnce(CancellationToken) -> WorkerFut,
+        WorkerFut: Future<Output = WorkerExit> + Send + 'static,
+    {
+        let session = self
+            .game_state
+            .promote_reservation_to_starting(reservation, self.channel_id, self.quiz.clone())
+            .map_err(map_game_state_error)?;
+
+        self.finish_start(session, join_voice, make_worker).await
+    }
+
+    #[cfg(test)]
     pub(super) async fn start<JoinFut, WorkerFn, WorkerFut>(
         self,
+        join_voice: JoinFut,
+        make_worker: WorkerFn,
+    ) -> Result<SessionId, MusicQuizCommandError>
+    where
+        JoinFut: Future<Output = Result<(), MusicQuizCommandError>>,
+        WorkerFn: FnOnce(CancellationToken) -> WorkerFut,
+        WorkerFut: Future<Output = WorkerExit> + Send + 'static,
+    {
+        let session = match self
+            .game_state
+            .claim_for_start(self.guild_id, self.channel_id, self.quiz.clone())
+            .map_err(map_game_state_error)?
+        {
+            StartClaim::Started(session) => session,
+            StartClaim::NeedsReconciliation(stale_session_id) => {
+                let mut reconcile_guard = ReconcileGuard::new(
+                    Arc::clone(&self.game_state),
+                    self.guild_id,
+                    stale_session_id,
+                );
+                if !reconcile_voice_cleanup(
+                    self.guild_id,
+                    stale_session_id,
+                    self.cleanup.as_ref(),
+                    self.policy.leave_timeout,
+                )
+                .await
+                {
+                    return Err(MusicQuizCommandError::VoiceCleanupPending);
+                }
+                let session = self
+                    .game_state
+                    .complete_reconciliation_and_start(
+                        self.guild_id,
+                        stale_session_id,
+                        self.channel_id,
+                        self.quiz.clone(),
+                    )
+                    .map_err(map_game_state_error)?;
+                reconcile_guard.disarm();
+                session
+            }
+        };
+
+        self.finish_start(session, join_voice, make_worker).await
+    }
+
+    async fn finish_start<JoinFut, WorkerFn, WorkerFut>(
+        self,
+        session: SessionHandle,
         join_voice: JoinFut,
         make_worker: WorkerFn,
     ) -> Result<SessionId, MusicQuizCommandError>
@@ -223,42 +341,11 @@ impl SessionSupervisor {
         let Self {
             game_state,
             guild_id,
-            channel_id,
+            channel_id: _,
             quiz,
             cleanup,
             policy,
         } = self;
-
-        let session = match game_state
-            .claim_for_start(guild_id, channel_id, quiz.clone())
-            .map_err(map_game_state_error)?
-        {
-            StartClaim::Started(session) => session,
-            StartClaim::NeedsReconciliation(stale_session_id) => {
-                let mut reconcile_guard =
-                    ReconcileGuard::new(Arc::clone(&game_state), guild_id, stale_session_id);
-                if !reconcile_voice_cleanup(
-                    guild_id,
-                    stale_session_id,
-                    cleanup.as_ref(),
-                    policy.leave_timeout,
-                )
-                .await
-                {
-                    return Err(MusicQuizCommandError::VoiceCleanupPending);
-                }
-                let session = game_state
-                    .complete_reconciliation_and_start(
-                        guild_id,
-                        stale_session_id,
-                        channel_id,
-                        quiz.clone(),
-                    )
-                    .map_err(map_game_state_error)?;
-                reconcile_guard.disarm();
-                session
-            }
-        };
 
         let mut join_guard = JoinCleanupGuard::new(JoinCleanupContext {
             game_state: Arc::clone(&game_state),
@@ -309,6 +396,10 @@ fn map_game_state_error(error: GameStateError) -> MusicQuizCommandError {
     match error {
         GameStateError::GameAlreadyActiveInServer => {
             MusicQuizCommandError::GameAlreadyRunningInGuild
+        }
+        GameStateError::PreparationAlreadyInProgress => MusicQuizCommandError::QuizAlreadyPreparing,
+        GameStateError::TooManyConcurrentPreparations => {
+            MusicQuizCommandError::TooManyQuizzesPreparing
         }
         GameStateError::CleanupPending => MusicQuizCommandError::VoiceCleanupPending,
         GameStateError::ShuttingDown => MusicQuizCommandError::ServiceShuttingDown,
