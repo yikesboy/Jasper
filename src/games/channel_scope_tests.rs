@@ -291,3 +291,6 @@ async fn rejected_duplicate_cannot_change_the_registered_channel() {
     assert_eq!(original.leaderboard().await, vec![(UserId::new(1), 3)]);
     assert_eq!(duplicate.leaderboard().await, vec![(UserId::new(1), 0)]);
 }
+
+#[path = "participant_scope_tests.rs"]
+mod participant_tests;

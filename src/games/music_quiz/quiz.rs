@@ -49,6 +49,9 @@ impl MusicQuiz {
         user_id: UserId,
         guess: &str,
     ) -> Result<GuessOutcome, MusicQuizError> {
+        if !self.session.is_participant(user_id) {
+            return Err(MusicQuizError::NotParticipant);
+        }
         let round = match self.session.current_round_mut() {
             Some(round) => round,
             None => return Err(MusicQuizError::NoRoundInProgress),
@@ -169,6 +172,10 @@ impl MusicQuiz {
 #[cfg(test)]
 #[path = "scoring_tests.rs"]
 mod scoring_tests;
+
+#[cfg(test)]
+#[path = "participant_tests.rs"]
+mod participant_tests;
 
 #[cfg(test)]
 mod tests {
