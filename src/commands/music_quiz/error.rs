@@ -37,6 +37,18 @@ pub enum MusicQuizCommandError {
     #[error("Voice connection was lost during preview playback.")]
     PlaybackDisconnected,
 
+    #[error("Music quiz ended because the bot was moved out of the quiz voice channel.")]
+    BotMovedFromVoiceChannel,
+
+    #[error("Music quiz ended because the bot was server-muted.")]
+    BotServerMuted,
+
+    #[error("Music quiz ended because everyone left the voice channel.")]
+    VoiceChannelEmpty,
+
+    #[error("Music quiz ended because its voice or text channel was deleted.")]
+    VoiceChannelDeleted,
+
     #[error("Audio playback event stream was lost.")]
     PlaybackEventsLost,
 

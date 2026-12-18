@@ -261,6 +261,7 @@ impl SessionSupervisor {
     pub(super) async fn start_with_reservation<JoinFut, WorkerFn, WorkerFut>(
         self,
         reservation: PreparationReservation,
+        voice_channel_id: ChannelId,
         join_voice: JoinFut,
         make_worker: WorkerFn,
     ) -> Result<SessionId, MusicQuizCommandError>
@@ -271,7 +272,12 @@ impl SessionSupervisor {
     {
         let session = self
             .game_state
-            .promote_reservation_to_starting(reservation, self.channel_id, self.quiz.clone())
+            .promote_reservation_to_starting(
+                reservation,
+                self.channel_id,
+                voice_channel_id,
+                self.quiz.clone(),
+            )
             .map_err(map_game_state_error)?;
 
         self.finish_start(session, join_voice, make_worker).await
@@ -290,7 +296,12 @@ impl SessionSupervisor {
     {
         let session = match self
             .game_state
-            .claim_for_start(self.guild_id, self.channel_id, self.quiz.clone())
+            .claim_for_start(
+                self.guild_id,
+                self.channel_id,
+                self.channel_id,
+                self.quiz.clone(),
+            )
             .map_err(map_game_state_error)?
         {
             StartClaim::Started(session) => session,
@@ -315,6 +326,7 @@ impl SessionSupervisor {
                     .complete_reconciliation_and_start(
                         self.guild_id,
                         stale_session_id,
+                        self.channel_id,
                         self.channel_id,
                         self.quiz.clone(),
                     )

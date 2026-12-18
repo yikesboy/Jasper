@@ -5,15 +5,14 @@ mod runtime;
 mod supervisor;
 mod voice;
 
+pub use runtime::human_voice_channel_participants;
 pub use supervisor::SHUTDOWN_DRAIN_TIMEOUT;
 
 use crate::Context;
 use crate::commands::MusicQuizCommandError;
 use crate::games::music_quiz::quiz::MusicQuiz;
 use preparation::MusicQuizPreparationService;
-use runtime::{
-    MusicQuizRuntime, PreparedMusicQuiz, get_user_voice_channel, get_voice_channel_participants,
-};
+use runtime::{MusicQuizRuntime, PreparedMusicQuiz, capture_voice_membership};
 use std::sync::Arc;
 use supervisor::run_cancellable_preparation;
 use tracing::{info, warn};
@@ -39,9 +38,8 @@ pub async fn start_from_command(
     );
 
     let spotify_playlist = Url::parse(&playlist).map_err(MusicQuizCommandError::InvalidUrl)?;
-    let voice_channel_id = get_user_voice_channel(&ctx, guild_id, ctx.author().id)?;
-    let participants = get_voice_channel_participants(&ctx, guild_id, voice_channel_id)?;
-    validate_participant_count(participants.len())?;
+    let initial_membership = capture_voice_membership(&ctx, guild_id, ctx.author().id)?;
+    validate_participant_count(initial_membership.participants.len())?;
 
     let runtime = MusicQuizRuntime::new(
         ctx.serenity_context().clone(),
@@ -64,8 +62,8 @@ pub async fn start_from_command(
     info!(
         guild_id = guild_id.get(),
         session_id = reservation.session_id().get(),
-        voice_channel_id = voice_channel_id.get(),
-        participant_count = participants.len(),
+        voice_channel_id = initial_membership.voice_channel_id.get(),
+        participant_count = initial_membership.participants.len(),
         total_rounds = requested_rounds,
         "Prepared music quiz context"
     );
@@ -93,9 +91,25 @@ pub async fn start_from_command(
         }
     };
 
+    // Revalidate the caller's voice channel and current human roster right before joining
+    // so moves or departures during preparation cannot leave the quiz on a stale snapshot.
+    let current_membership = capture_voice_membership(&ctx, guild_id, ctx.author().id)?;
+    validate_participant_count(current_membership.participants.len())?;
+    if current_membership.voice_channel_id != initial_membership.voice_channel_id
+        || current_membership.participants.len() != initial_membership.participants.len()
+    {
+        info!(
+            guild_id = guild_id.get(),
+            session_id = reservation.session_id().get(),
+            voice_channel_id = current_membership.voice_channel_id.get(),
+            participant_count = current_membership.participants.len(),
+            "Updated music quiz voice channel or roster after preparation"
+        );
+    }
+
     let prepared = PreparedMusicQuiz::new(
-        MusicQuiz::new(requested_rounds, participants),
-        voice_channel_id,
+        MusicQuiz::new(requested_rounds, current_membership.participants),
+        current_membership.voice_channel_id,
         tracks,
     );
 

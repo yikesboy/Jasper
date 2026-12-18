@@ -44,33 +44,72 @@ impl SessionId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    Cancelled,
+    BotDisconnected,
+    BotMoved,
+    BotServerMuted,
+    VoiceChannelEmpty,
+    ChannelDeleted,
+    GuildUnavailable,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceStateChange {
+    pub user_id: serenity::all::UserId,
+    pub old_channel_id: Option<ChannelId>,
+    pub new_channel_id: Option<ChannelId>,
+    pub server_muted: bool,
+    pub suppressed: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CancellationToken {
-    sender: watch::Sender<bool>,
-    receiver: watch::Receiver<bool>,
+    sender: watch::Sender<Option<StopReason>>,
+    receiver: watch::Receiver<Option<StopReason>>,
 }
 
 impl CancellationToken {
     pub fn new() -> Self {
-        let (sender, receiver) = watch::channel(false);
+        let (sender, receiver) = watch::channel(None);
         Self { sender, receiver }
     }
 
     pub fn cancel(&self) {
-        self.sender.send_replace(true);
+        self.cancel_with(StopReason::Cancelled);
+    }
+
+    pub fn cancel_with(&self, reason: StopReason) {
+        self.sender.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(reason);
+            true
+        });
     }
 
     pub fn is_cancelled(&self) -> bool {
-        *self.receiver.borrow()
+        self.receiver.borrow().is_some()
     }
 
     pub async fn cancelled(&self) {
+        let _ = self.wait_for_stop().await;
+    }
+
+    pub async fn wait_for_stop(&self) -> StopReason {
         let mut receiver = self.receiver.clone();
-        if *receiver.borrow_and_update() {
-            return;
+        if let Some(reason) = *receiver.borrow_and_update() {
+            return reason;
         }
-        // Only Err if all senders drop; treat channel closure as cancelled.
-        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+        // Only Err if all senders drop; treat channel closure as Cancelled.
+        receiver
+            .wait_for(|reason| reason.is_some())
+            .await
+            .ok()
+            .and_then(|reason| *reason)
+            .unwrap_or(StopReason::Cancelled)
     }
 }
 
@@ -94,6 +133,7 @@ pub enum SessionPhase {
 pub struct SessionStatus {
     pub session_id: SessionId,
     pub channel_id: ChannelId,
+    pub voice_channel_id: Option<ChannelId>,
     pub phase: SessionPhase,
     pub cancelled: bool,
 }
@@ -160,8 +200,14 @@ pub struct GameState {
 
 enum GuildSessionState {
     Preparing,
-    Starting(MusicQuizHandle),
-    Running(MusicQuizHandle),
+    Starting {
+        quiz: MusicQuizHandle,
+        voice_channel_id: ChannelId,
+    },
+    Running {
+        quiz: MusicQuizHandle,
+        voice_channel_id: ChannelId,
+    },
     CleaningUp,
     CleanupPending,
     Reconciling,
@@ -171,8 +217,8 @@ impl GuildSessionState {
     fn phase(&self) -> SessionPhase {
         match self {
             Self::Preparing => SessionPhase::Preparing,
-            Self::Starting(_) => SessionPhase::Starting,
-            Self::Running(_) => SessionPhase::Running,
+            Self::Starting { .. } => SessionPhase::Starting,
+            Self::Running { .. } => SessionPhase::Running,
             Self::CleaningUp => SessionPhase::CleaningUp,
             Self::CleanupPending => SessionPhase::CleanupPending,
             Self::Reconciling => SessionPhase::Reconciling,
@@ -181,7 +227,19 @@ impl GuildSessionState {
 
     fn active_quiz(&self) -> Option<MusicQuizHandle> {
         match self {
-            Self::Starting(quiz) | Self::Running(quiz) => Some(quiz.clone()),
+            Self::Starting { quiz, .. } | Self::Running { quiz, .. } => Some(quiz.clone()),
+            Self::Preparing | Self::CleaningUp | Self::CleanupPending | Self::Reconciling => None,
+        }
+    }
+
+    fn voice_channel_id(&self) -> Option<ChannelId> {
+        match self {
+            Self::Starting {
+                voice_channel_id, ..
+            }
+            | Self::Running {
+                voice_channel_id, ..
+            } => Some(*voice_channel_id),
             Self::Preparing | Self::CleaningUp | Self::CleanupPending | Self::Reconciling => None,
         }
     }
@@ -264,9 +322,16 @@ impl GameState {
     fn new_starting_entry(
         &self,
         channel_id: ChannelId,
+        voice_channel_id: ChannelId,
         quiz: MusicQuizHandle,
     ) -> (GuildMusicQuiz, SessionHandle) {
-        self.new_entry(channel_id, GuildSessionState::Starting(quiz))
+        self.new_entry(
+            channel_id,
+            GuildSessionState::Starting {
+                quiz,
+                voice_channel_id,
+            },
+        )
     }
 
     fn build_preparation_reservation(
@@ -375,6 +440,7 @@ impl GameState {
         &self,
         mut reservation: PreparationReservation,
         channel_id: ChannelId,
+        voice_channel_id: ChannelId,
         quiz: MusicQuizHandle,
     ) -> Result<SessionHandle, GameStateError> {
         let guild_id = reservation.guild_id;
@@ -392,7 +458,10 @@ impl GameState {
                     && entry.get().channel_id == channel_id
                     && entry.get().state.phase() == SessionPhase::Preparing =>
             {
-                entry.get_mut().state = GuildSessionState::Starting(quiz);
+                entry.get_mut().state = GuildSessionState::Starting {
+                    quiz,
+                    voice_channel_id,
+                };
                 // Ownership transfers to the session lifecycle; disarm reservation so
                 // dropping it releases the global preparation permit without removing the guild.
                 reservation.disarm();
@@ -435,7 +504,7 @@ impl GameState {
         let handle = match self.games.entry(guild_id) {
             Entry::Occupied(entry) => return Err(occupied_phase_error(entry.get().state.phase())),
             Entry::Vacant(entry) => {
-                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                let (guild_entry, handle) = self.new_starting_entry(channel_id, channel_id, quiz);
                 entry.insert(guild_entry);
                 handle
             }
@@ -455,6 +524,7 @@ impl GameState {
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
+        voice_channel_id: ChannelId,
         quiz: MusicQuizHandle,
     ) -> Result<StartClaim, GameStateError> {
         if self.shutting_down.load(Ordering::Acquire) {
@@ -470,7 +540,8 @@ impl GameState {
                 phase => return Err(occupied_phase_error(phase)),
             },
             Entry::Vacant(entry) => {
-                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                let (guild_entry, handle) =
+                    self.new_starting_entry(channel_id, voice_channel_id, quiz);
                 entry.insert(guild_entry);
                 handle
             }
@@ -490,6 +561,7 @@ impl GameState {
         guild_id: GuildId,
         stale_session_id: SessionId,
         channel_id: ChannelId,
+        voice_channel_id: ChannelId,
         quiz: MusicQuizHandle,
     ) -> Result<SessionHandle, GameStateError> {
         if self.shutting_down.load(Ordering::Acquire) {
@@ -502,13 +574,15 @@ impl GameState {
                 if entry.get().session_id == stale_session_id
                     && entry.get().state.phase() == SessionPhase::Reconciling =>
             {
-                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                let (guild_entry, handle) =
+                    self.new_starting_entry(channel_id, voice_channel_id, quiz);
                 entry.insert(guild_entry);
                 handle
             }
             Entry::Occupied(entry) => return Err(occupied_phase_error(entry.get().state.phase())),
             Entry::Vacant(entry) => {
-                let (guild_entry, handle) = self.new_starting_entry(channel_id, quiz);
+                let (guild_entry, handle) =
+                    self.new_starting_entry(channel_id, voice_channel_id, quiz);
                 entry.insert(guild_entry);
                 handle
             }
@@ -540,9 +614,15 @@ impl GameState {
     pub fn mark_running(&self, guild_id: GuildId, session_id: SessionId) -> bool {
         if let Some(mut entry) = self.games.get_mut(&guild_id)
             && entry.session_id == session_id
-            && let Some(quiz) = entry.state.active_quiz()
+            && let GuildSessionState::Starting {
+                quiz,
+                voice_channel_id,
+            } = &entry.state
         {
-            entry.state = GuildSessionState::Running(quiz);
+            entry.state = GuildSessionState::Running {
+                quiz: quiz.clone(),
+                voice_channel_id: *voice_channel_id,
+            };
             return true;
         }
         false
@@ -572,9 +652,72 @@ impl GameState {
         self.games.get(&guild_id).map(|entry| SessionStatus {
             session_id: entry.session_id,
             channel_id: entry.channel_id,
+            voice_channel_id: entry.state.voice_channel_id(),
             phase: entry.state.phase(),
             cancelled: entry.cancel.is_cancelled(),
         })
+    }
+
+    pub fn handle_voice_state_update(
+        &self,
+        guild_id: GuildId,
+        bot_user_id: serenity::all::UserId,
+        change: VoiceStateChange,
+        remaining_humans_in_quiz_channel: Option<usize>,
+    ) -> Option<StopReason> {
+        let entry = self.games.get(&guild_id)?;
+        let quiz_voice_channel_id = entry.state.voice_channel_id()?;
+        let phase = entry.state.phase();
+
+        let reason = if change.user_id == bot_user_id {
+            if change.new_channel_id == Some(quiz_voice_channel_id)
+                && (change.server_muted || change.suppressed)
+            {
+                Some(StopReason::BotServerMuted)
+            } else if phase == SessionPhase::Running {
+                match change.new_channel_id {
+                    None => Some(StopReason::BotDisconnected),
+                    Some(channel_id) if channel_id != quiz_voice_channel_id => {
+                        Some(StopReason::BotMoved)
+                    }
+                    Some(_) => None,
+                }
+            } else {
+                None
+            }
+        } else if phase == SessionPhase::Running
+            && change.old_channel_id == Some(quiz_voice_channel_id)
+            && change.new_channel_id != Some(quiz_voice_channel_id)
+            && remaining_humans_in_quiz_channel == Some(0)
+        {
+            Some(StopReason::VoiceChannelEmpty)
+        } else {
+            None
+        }?;
+
+        entry.cancel.cancel_with(reason);
+        Some(reason)
+    }
+
+    pub fn handle_channel_delete(
+        &self,
+        guild_id: GuildId,
+        deleted_channel_id: ChannelId,
+    ) -> Option<SessionId> {
+        let entry = self.games.get(&guild_id)?;
+        let matches_channel = entry.channel_id == deleted_channel_id
+            || entry.state.voice_channel_id() == Some(deleted_channel_id);
+        if !matches_channel {
+            return None;
+        }
+        entry.cancel.cancel_with(StopReason::ChannelDeleted);
+        Some(entry.session_id)
+    }
+
+    pub fn handle_guild_delete(&self, guild_id: GuildId) -> Option<SessionId> {
+        let entry = self.games.get(&guild_id)?;
+        entry.cancel.cancel_with(StopReason::GuildUnavailable);
+        Some(entry.session_id)
     }
 
     pub fn cancel_session(&self, guild_id: GuildId) -> Option<SessionId> {
