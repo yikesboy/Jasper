@@ -1,9 +1,12 @@
 use super::notifier::MusicQuizNotifier;
+use super::playback::{PlaybackState, wait_until_ended, wait_until_ready};
 use super::voice::MusicQuizVoice;
-use crate::commands::MusicQuizCommandError;
-use crate::games::music_quiz::{MusicQuizHandle, QuizTrack, handle::RoundCompletion, quiz::MusicQuiz};
-use crate::games::state::{GameState, GameStateError};
 use crate::Context;
+use crate::commands::MusicQuizCommandError;
+use crate::games::music_quiz::{
+    MusicQuizHandle, QuizTrack, handle::RoundCompletion, quiz::MusicQuiz,
+};
+use crate::games::state::{GameState, GameStateError};
 use serenity::all::{ChannelId, GuildId, UserId};
 use serenity::client::Context as SerenityContext;
 use std::sync::Arc;
@@ -17,7 +20,11 @@ pub(crate) struct PreparedMusicQuiz {
 }
 
 impl PreparedMusicQuiz {
-    pub(crate) fn new(quiz: MusicQuiz, voice_channel_id: ChannelId, tracks: Vec<QuizTrack>) -> Self {
+    pub(crate) fn new(
+        quiz: MusicQuiz,
+        voice_channel_id: ChannelId,
+        tracks: Vec<QuizTrack>,
+    ) -> Self {
         Self {
             quiz,
             voice_channel_id,
@@ -94,7 +101,10 @@ impl MusicQuizRuntime {
 
             match result {
                 Ok(()) => {
-                    info!(guild_id = self.guild_id.get(), "Music quiz finished successfully");
+                    info!(
+                        guild_id = self.guild_id.get(),
+                        "Music quiz finished successfully"
+                    );
                 }
                 Err(error) => {
                     error!(
@@ -122,7 +132,13 @@ impl MusicQuizRuntime {
     ) -> Result<(), MusicQuizCommandError> {
         for track in tracks {
             let preview_url = track.preview_url().clone();
+            let mut playback = self.voice.play_preview(&preview_url).await?;
+            let ready_at =
+                wait_until_ready(&mut playback.state, &mut playback.disconnected).await?;
+            // Until readiness there is no new round; the previous round stays closed.
             quiz.start_round(track).await;
+            quiz.set_round_deadline(ready_at + Duration::from_secs(25))
+                .await;
             let progress = quiz.round_progress().await;
 
             debug!(
@@ -132,10 +148,19 @@ impl MusicQuizRuntime {
                 "Starting music quiz round"
             );
 
-            self.notifier.send_round_start(&quiz).await?;
-            self.voice.play_preview(&preview_url).await?;
-            let (round_end, completion) = wait_for_round_completion_or_timeout(&quiz).await;
-            self.voice.stop().await?;
+            let outcome = tokio::try_join!(
+                self.notifier.send_round_start(&quiz),
+                wait_for_playback_round(
+                    &quiz,
+                    ready_at,
+                    &mut playback.state,
+                    &mut playback.disconnected,
+                )
+            )
+            .map(|(_, result)| result);
+            // Stop this exact track on every exit path, including cancellation.
+            drop(playback);
+            let (round_end, completion) = outcome?;
             if let Some(completion) = completion {
                 self.notifier.send_round_completion(&completion).await?;
             }
@@ -152,9 +177,11 @@ impl MusicQuizRuntime {
     }
 }
 
+#[derive(Debug)]
 enum RoundEndReason {
     GuessedEarly,
     TimedOut,
+    TrackEnded,
 }
 
 impl RoundEndReason {
@@ -162,6 +189,7 @@ impl RoundEndReason {
         match self {
             Self::GuessedEarly => "guessed_early",
             Self::TimedOut => "timed_out",
+            Self::TrackEnded => "track_ended",
         }
     }
 }
@@ -209,10 +237,18 @@ pub fn get_voice_channel_participants(
         .collect())
 }
 
+#[cfg(test)]
 async fn wait_for_round_completion_or_timeout(
     quiz: &MusicQuizHandle,
 ) -> (RoundEndReason, Option<RoundCompletion>) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    wait_for_round_until(quiz, deadline).await
+}
+
+async fn wait_for_round_until(
+    quiz: &MusicQuizHandle,
+    deadline: tokio::time::Instant,
+) -> (RoundEndReason, Option<RoundCompletion>) {
     quiz.set_round_deadline(deadline).await;
     let reason = tokio::select! {
         Ok(()) = quiz.wait_for_round_complete() => RoundEndReason::GuessedEarly,
@@ -222,6 +258,22 @@ async fn wait_for_round_completion_or_timeout(
     // Close under the guess mutex before any stop/reveal/intermission awaits.
     let completion = quiz.close_round().await;
     (reason, completion)
+}
+
+async fn wait_for_playback_round(
+    quiz: &MusicQuizHandle,
+    ready_at: tokio::time::Instant,
+    state: &mut tokio::sync::watch::Receiver<PlaybackState>,
+    disconnected: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(RoundEndReason, Option<RoundCompletion>), MusicQuizCommandError> {
+    tokio::select! {
+        biased;
+        result = wait_until_ended(state, disconnected) => {
+            let completion = quiz.close_round().await;
+            result.map(|()| (RoundEndReason::TrackEnded, completion))
+        }
+        result = wait_for_round_until(quiz, ready_at + Duration::from_secs(25)) => Ok(result),
+    }
 }
 
 async fn delay_between_rounds(quiz: &MusicQuizHandle) {

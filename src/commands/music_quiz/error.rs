@@ -8,6 +8,21 @@ use url::ParseError;
 
 #[derive(Error, Debug)]
 pub enum MusicQuizCommandError {
+    #[error("Audio preview did not become playable within 10 seconds.")]
+    PlaybackStartupTimedOut,
+
+    #[error("Audio preview failed to load or decode.")]
+    PlaybackFailed,
+
+    #[error("Audio preview ended before becoming playable.")]
+    PlaybackEndedBeforeReady,
+
+    #[error("Voice connection was lost during preview playback.")]
+    PlaybackDisconnected,
+
+    #[error("Audio playback event stream was lost.")]
+    PlaybackEventsLost,
+
     #[error("Guild not cached")]
     GuildNotCached,
 
@@ -56,7 +71,9 @@ pub enum MusicQuizCommandError {
     #[error("Playlist contains not enough songs. Expected: {expected} Actual: {actual}")]
     PlaylistContainsNotEnoughSongs { expected: u32, actual: u32 },
 
-    #[error("Playlist contains not enough previewable songs. Expected: {expected} Actual: {actual}")]
+    #[error(
+        "Playlist contains not enough previewable songs. Expected: {expected} Actual: {actual}"
+    )]
     PlaylistContainsNotEnoughPreviewableSongs { expected: u32, actual: u32 },
 
     #[error("Failed to join voice channel: {0}")]
